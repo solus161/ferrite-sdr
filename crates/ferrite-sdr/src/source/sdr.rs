@@ -26,10 +26,13 @@ pub const CPAL_BLOCK: usize = 164 * AUDIO_CHANNELS;
 pub const IQ_SLOTS: usize = 16;
 pub const IQ_BLOCK: usize = 16384;
 
-/// This is the initial frequency deviation from center freq.
-/// In practice, tunning to left/right of the center freq improves sound quality.
-/// This is just initial deviation, and could later changed when running.
-pub const OFFSET_TUNING_HZ: u32 = 350_000;
+/// Startup gap between the centre (Freq) and the demodulated channel (Tuned),
+/// applied in software by the `Xlator`. Keeps the channel off the DC spike at
+/// the centre; Tuned can be moved anywhere within `TUNE_SPAN_HZ` afterwards.
+///
+/// Not librtlsdr's hardware *offset tuning* (`CtrlSignal::OffsetTuning`), which
+/// moves the tuner's analogue LO and leaves the samples centred on Freq.
+pub const CHANNEL_OFFSET_HZ: u32 = 350_000;
 
 /// How far the tuned channel may sit from the centre, either side.
 /// The invariant this has to satisfy is `TUNE_SPAN_HZ + bandwidth / 2 < sample_rate / 2`.

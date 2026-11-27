@@ -13,7 +13,7 @@ mod tui;
 use sdr_core::{control_signal::CtrlSignal, exceptions::CustomError, spmc::RingProducer};
 
 #[allow(unused_imports)] // RawFlow: swap it in below for dev A/B
-use crate::source::{AudioChain, CPAL_BLOCK, DSPFlow, IQ_BLOCK, IQ_SLOTS, OFFSET_TUNING_HZ, RawFlow, SDR};
+use crate::source::{AudioChain, CPAL_BLOCK, DSPFlow, IQ_BLOCK, IQ_SLOTS, CHANNEL_OFFSET_HZ, RawFlow, SDR};
 use crate::source::sdr::TUNE_SPAN_HZ;
 use crate::speaker::Speaker;
 use crate::tui::{tui_core::Tui, tui_states::Health, tui_states::TuiStates};
@@ -28,7 +28,7 @@ const DEFAULT_GAIN_TENTHS: i32 = 200;
 const DEFAULT_STEP_HZ: u32 = 100_000;
 
 /// Ring geometry lives with the producers: audio is `IQ_SLOTS × CPAL_BLOCK`,
-/// raw IQ is `IQ_SLOTS × IQ_BLOCK` (see `source::source`). A block only becomes
+/// raw IQ is `IQ_SLOTS × IQ_BLOCK` (see `source::sdr`). A block only becomes
 /// readable once it is full, so the block size is a latency floor paid by every
 /// consumer — CPAL_BLOCK (164 stereo frames) @ 48 kHz is ~3.4 ms, ~55 ms for
 /// the whole ring.
@@ -86,9 +86,9 @@ fn mhz_arg(args: &[String], flag: &str) -> Result<Option<u32>, String> {
 
 /// Startup `(center, tuned)` in Hz from `--center <MHz>` and `--freq <MHz>`.
 ///
-/// - `--freq` alone sets the *channel*; the LO sits `OFFSET_TUNING_HZ` below it
+/// - `--freq` alone sets the *channel*; the LO sits `CHANNEL_OFFSET_HZ` below it
 ///   so the station does not open on the DC spike (same as the default).
-/// - `--center` alone sets the LO; the channel sits `OFFSET_TUNING_HZ` above.
+/// - `--center` alone sets the LO; the channel sits `CHANNEL_OFFSET_HZ` above.
 /// - Both set each directly; the channel must be within `TUNE_SPAN_HZ` of the LO.
 ///
 /// Both have to land inside the Control panel's `FREQ_RANGE`, or the first
@@ -99,9 +99,9 @@ fn start_freqs(args: impl IntoIterator<Item = String>) -> Result<(u32, u32), Str
     let tuned = mhz_arg(&args, "--freq")?;
     let (center, tuned) = match (center, tuned) {
         (Some(c), Some(t)) => (c, t),
-        (Some(c), None) => (c, c.saturating_add(OFFSET_TUNING_HZ)),
-        (None, Some(t)) => (t.saturating_sub(OFFSET_TUNING_HZ), t),
-        (None, None) => (DEFAULT_TUNED_HZ - OFFSET_TUNING_HZ, DEFAULT_TUNED_HZ),
+        (Some(c), None) => (c, c.saturating_add(CHANNEL_OFFSET_HZ)),
+        (None, Some(t)) => (t.saturating_sub(CHANNEL_OFFSET_HZ), t),
+        (None, None) => (DEFAULT_TUNED_HZ - CHANNEL_OFFSET_HZ, DEFAULT_TUNED_HZ),
     };
     let (lo, hi) = tui::control_view::FREQ_RANGE;
     let mhz = |hz: u32| hz as f64 / 1e6;
@@ -157,7 +157,7 @@ fn main() -> Result<(), CustomError> {
     Two frequencies (`source.rs`). `center_freq` is the LO, written
     to the dongle verbatim; it is the centre of the sampled span and of the
     waterfall. `tuned_freq` is the channel, and the Xlator shifts it down to 0 Hz
-    for the demodulator. They start OFFSET_TUNING_HZ apart so the channel does
+    for the demodulator. They start CHANNEL_OFFSET_HZ apart so the channel does
     not open on the LO-leakage spike, and the channel may sit anywhere within
     TUNE_SPAN_HZ of the centre.
 
@@ -418,7 +418,7 @@ mod freq_arg_tests {
 
     #[test]
     fn defaults_without_the_flag() {
-        let want = (DEFAULT_TUNED_HZ - OFFSET_TUNING_HZ, DEFAULT_TUNED_HZ);
+        let want = (DEFAULT_TUNED_HZ - CHANNEL_OFFSET_HZ, DEFAULT_TUNED_HZ);
         assert_eq!(parse(&[]), Ok(want));
         assert_eq!(parse(&["--trace"]), Ok(want));
     }

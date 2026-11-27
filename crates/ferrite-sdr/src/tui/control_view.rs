@@ -46,7 +46,7 @@ const STEP_LADDER: [u32; 6] = [1_000, 5_000, 10_000, 50_000, 100_000, 1_000_000]
 const SQUELCH_RANGE: (i32, i32) = (-100, 0);
 
 /// Channel widths worth offering. This is the *channel*, not the tuner's IF
-/// filter — `source::source` widens it to clear the offset-tuning gap.
+/// filter — `source::sdr` widens it to clear the tunable span.
 const BW_LADDER: [u32; 6] = [50_000, 100_000, 200_000, 300_000, 500_000, 1_000_000];
 
 /// Keeps the colour range from collapsing to a single step, which renders as a

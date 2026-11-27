@@ -65,7 +65,7 @@ pub struct TuiStates {
     pub gain_tenths: Rc<Cell<i32>>,
     pub agc: Rc<Cell<bool>>,
     /// Channel bandwidth. The tuner's IF filter is set wider than this to clear
-    /// the offset-tuning gap; see `source::source`.
+    /// the tunable span; see `source::sdr::tuner_bandwidth`.
     pub bandwidth: Rc<Cell<u32>>,
     /// Signed: most dongles need a negative correction.
     pub ppm: Rc<Cell<i32>>,
