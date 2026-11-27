@@ -25,6 +25,7 @@ implemented. See [Limitations](#limitations).
 - Pause (`Space`) stops the dongle, the audio stream and the FFT, not just
   the sound
 - RSSI, stereo pilot, ring lag and audio underruns in the Info panel
+- Settings saved automatically and restored on the next start
 - Optional trace log (`--trace`) for debugging, off by default
 
 ## Requirements
@@ -105,21 +106,37 @@ ferrite-sdr --freq 57.450              # tune 57.450 MHz (centre 350 kHz below)
 ferrite-sdr --center 57.6              # centre on 57.6 MHz (tuned 350 kHz above)
 ferrite-sdr --center 57.0 --freq 57.6  # set both
 ferrite-sdr --offset-tuning            # start with hardware offset tuning on
+ferrite-sdr --no-config                # defaults this run; settings file untouched
 ferrite-sdr --trace                    # also log to ./ferrite-sdr.log
 ferrite-sdr --trace /tmp/f.log         # log to a chosen file
 ```
 
 | Option | Effect |
 |---|---|
-| `--freq <MHz>` | Channel to tune at startup (Tuned). Without `--center`, the centre sits 350 kHz below it |
+| `--freq <MHz>` | Channel to tune at startup (Tuned), instead of the saved one. Without `--center`, the centre sits 350 kHz below it |
 | `--center <MHz>` | Dongle centre frequency at startup (Freq). Without `--freq`, the channel sits 350 kHz above it. With both, the channel must be within 1 MHz of the centre |
 | `--offset-tuning` | Start with **Offset tuning** on (see Controls) |
+| `--no-config` | Ignore the saved settings and start from the defaults; nothing is saved this run |
 | `--trace [path]` | Log to a file, `./ferrite-sdr.log` by default |
 | `--iq-csv [path]` | Debug: ~20 IQ samples/s at each stage (raw, DC-removed, balanced) plus imbalance statistics, `./ferrite-iq.csv` by default |
 | `--iq-burst [path]` | Debug: one contiguous 8192-sample IQ block per second at each stage, `./ferrite-burst.csv` by default. `tools/burst_spectrum.py` plots its spectrum |
 
 Frequencies are in MHz and may be decimal. An out-of-range value exits with an
 error.
+
+### Saved settings
+
+Every Control panel value (frequencies, step, gain, AGC, bandwidth, PPM,
+Offset tuning, IQ bal, volume, mute, squelch, de-emphasis, floor and ceiling)
+is saved about a second after it changes, and again on quit, to
+`~/.config/ferrite-sdr/config.toml` (`$XDG_CONFIG_HOME/ferrite-sdr/` if that is
+set). The next start picks up where the last run left off. Flags override the
+saved values for that run, and the overridden values are then saved too.
+
+The file is plain `key = value` text and can be edited by hand while ferrite
+is not running. A key it does not recognise, or a value it cannot read, is
+skipped with a warning and that setting falls back to its default. Delete the
+file to reset everything.
 
 The screen has a sidebar with two panels, **Control** and **Info**, next to
 the spectrum and waterfall. Warnings and errors flash on the bottom bar. Press

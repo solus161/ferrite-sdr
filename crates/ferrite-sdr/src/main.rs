@@ -6,6 +6,7 @@ use std::sync::mpsc::channel;
 #[macro_use]
 mod log;
 
+mod config;
 mod source;
 mod speaker;
 mod tui;
@@ -14,18 +15,10 @@ use sdr_core::{control_signal::CtrlSignal, exceptions::CustomError, spmc::RingPr
 
 #[allow(unused_imports)] // RawFlow: swap it in below for dev A/B
 use crate::source::{AudioChain, CPAL_BLOCK, DSPFlow, IQ_BLOCK, IQ_SLOTS, CHANNEL_OFFSET_HZ, RawFlow, SDR};
+use crate::config::Config;
 use crate::source::sdr::TUNE_SPAN_HZ;
 use crate::speaker::Speaker;
 use crate::tui::{tui_core::Tui, tui_states::Health, tui_states::TuiStates};
-
-/// Startup gain, in librtlsdr's tenths of a dB. Snapped to the tuner's own
-/// table at open, so this is a request, not a promise — 20 dB lands on the
-/// FC0013's 19.7 dB ceiling and near the top of an R820T's range.
-const DEFAULT_GAIN_TENTHS: i32 = 200;
-
-/// How far one `←`/`→` press moves the frequency at startup. 100 kHz is the
-/// spacing of the FM broadcast raster in most of the world.
-const DEFAULT_STEP_HZ: u32 = 100_000;
 
 /// Ring geometry lives with the producers: audio is `IQ_SLOTS × CPAL_BLOCK`,
 /// raw IQ is `IQ_SLOTS × IQ_BLOCK` (see `source::sdr`). A block only becomes
@@ -62,9 +55,6 @@ fn optional_path(flag: &str, default: &str) -> Option<PathBuf> {
     None
 }
 
-/// Channel demodulated at startup when `--freq` is not given.
-const DEFAULT_TUNED_HZ: u32 = 91_000_000;
-
 /// `<flag> <MHz>` → Hz, e.g. `--freq 57.450` → 57_450_000. `None` when absent.
 fn mhz_arg(args: &[String], flag: &str) -> Result<Option<u32>, String> {
     let Some(at) = args.iter().position(|a| a == flag) else {
@@ -86,14 +76,15 @@ fn mhz_arg(args: &[String], flag: &str) -> Result<Option<u32>, String> {
 
 /// Startup `(center, tuned)` in Hz from `--center <MHz>` and `--freq <MHz>`.
 ///
+/// - Neither flag: `saved`, the pair from the config file (or the defaults).
 /// - `--freq` alone sets the *channel*; the LO sits `CHANNEL_OFFSET_HZ` below it
-///   so the station does not open on the DC spike (same as the default).
+///   so the station does not open on the DC spike.
 /// - `--center` alone sets the LO; the channel sits `CHANNEL_OFFSET_HZ` above.
 /// - Both set each directly; the channel must be within `TUNE_SPAN_HZ` of the LO.
-///
-/// Both have to land inside the Control panel's `FREQ_RANGE`, or the first
-/// ←/→ press would clamp the centre and drag the channel with it.
-fn start_freqs(args: impl IntoIterator<Item = String>) -> Result<(u32, u32), String> {
+fn start_freqs(
+    args: impl IntoIterator<Item = String>,
+    saved: (u32, u32),
+) -> Result<(u32, u32), String> {
     let args: Vec<String> = args.into_iter().collect();
     let center = mhz_arg(&args, "--center")?;
     let tuned = mhz_arg(&args, "--freq")?;
@@ -101,8 +92,16 @@ fn start_freqs(args: impl IntoIterator<Item = String>) -> Result<(u32, u32), Str
         (Some(c), Some(t)) => (c, t),
         (Some(c), None) => (c, c.saturating_add(CHANNEL_OFFSET_HZ)),
         (None, Some(t)) => (t.saturating_sub(CHANNEL_OFFSET_HZ), t),
-        (None, None) => (DEFAULT_TUNED_HZ - CHANNEL_OFFSET_HZ, DEFAULT_TUNED_HZ),
+        (None, None) => saved,
     };
+    check_freqs(center, tuned)?;
+    Ok((center, tuned))
+}
+
+/// Both have to land inside the Control panel's `FREQ_RANGE`, or the first
+/// ←/→ press would clamp the centre and drag the channel with it, and the
+/// channel has to be within `TUNE_SPAN_HZ` of the centre.
+fn check_freqs(center: u32, tuned: u32) -> Result<(), String> {
     let (lo, hi) = tui::control_view::FREQ_RANGE;
     let mhz = |hz: u32| hz as f64 / 1e6;
     for (name, hz) in [("centre", center), ("tuned", tuned)] {
@@ -123,7 +122,7 @@ fn start_freqs(args: impl IntoIterator<Item = String>) -> Result<(u32, u32), Str
             mhz(center)
         ));
     }
-    Ok((center, tuned))
+    Ok(())
 }
 
 fn main() -> Result<(), CustomError> {
@@ -137,7 +136,27 @@ fn main() -> Result<(), CustomError> {
         println!("tracing to {}", p.display());
     }
 
-    let (center, tuned) = start_freqs(std::env::args().skip(1)).unwrap_or_else(|e| {
+    // Last run's settings. `--no-config` starts from the defaults and leaves
+    // the file alone; flags below override individual values either way.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let config_path = if args.iter().any(|a| a == "--no-config") {
+        None
+    } else {
+        Config::default_path()
+    };
+    let cfg = config_path.as_deref().map(Config::load).unwrap_or_default();
+
+    // A saved pair that no longer validates (hand edit, a narrower build)
+    // falls back to the defaults rather than refusing to start.
+    let saved = match check_freqs(cfg.center_hz, cfg.tuned_hz) {
+        Ok(()) => (cfg.center_hz, cfg.tuned_hz),
+        Err(e) => {
+            log_warn!("saved frequencies ignored: {e}");
+            let d = Config::default();
+            (d.center_hz, d.tuned_hz)
+        }
+    };
+    let (center, tuned) = start_freqs(args.iter().cloned(), saved).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });
@@ -241,14 +260,14 @@ fn main() -> Result<(), CustomError> {
     // Health states is shared accross threads: source, fft, cpal, etc
     let health = Health::new(consumer_audio.lag(), consumer_fft.lag());
 
-    let volumn_scale = Arc::new(AtomicU32::new(100));
-    let muted = Arc::new(AtomicBool::new(false));
+    let volumn_scale = Arc::new(AtomicU32::new(cfg.volume));
+    let muted = Arc::new(AtomicBool::new(cfg.muted));
 
-    // I/Q image cancellation, on by default. Toggled from the Control panel.
-    let iq_balance = Arc::new(AtomicBool::new(true));
+    // I/Q image cancellation. Toggled from the Control panel.
+    let iq_balance = Arc::new(AtomicBool::new(cfg.iq_balance));
 
     // Squelch's open threshold
-    let squelch = Arc::new(AtomicI32::new(-30));
+    let squelch = Arc::new(AtomicI32::new(cfg.squelch_db));
 
     // Speaker. Fills in both rates, since it is what asks cpal for one.
     let speaker = Speaker::new(
@@ -265,20 +284,22 @@ fn main() -> Result<(), CustomError> {
         speaker.audio_rate,
         center,
         tuned,
-        DEFAULT_STEP_HZ,
-        DEFAULT_GAIN_TENTHS,
-        300_000,
-        0,
-        -90.0,
-        0.0,
+        cfg.step_hz,
+        cfg.gain_tenths,
+        cfg.bandwidth_hz,
+        cfg.ppm,
+        cfg.floor_db,
+        cfg.ceil_db,
         volumn_scale,
         muted,
         squelch.clone(),
         iq_balance.clone(),
-        // `--offset-tuning`: start with librtlsdr's hardware offset tuning on.
-        // Also a Control panel toggle ("Offset tuning").
-        std::env::args().any(|a| a == "--offset-tuning"),
+        // `--offset-tuning` forces librtlsdr's hardware offset tuning on;
+        // otherwise the saved state. Also a Control panel toggle.
+        cfg.offset_tuning || args.iter().any(|a| a == "--offset-tuning"),
     );
+    states.agc.set(cfg.agc);
+    states.deemph_us.set(cfg.deemph_us);
 
     // DSP
     let dsp = DSPFlow::new_boxed(squelch);
@@ -290,10 +311,19 @@ fn main() -> Result<(), CustomError> {
         states.center_freq.get(),
         states.tuned_freq.get(),
         states.bandwidth.get(),
-        (DEFAULT_GAIN_TENTHS / 10).max(0) as u32,
+        cfg.gain_tenths,
         states.offset_tuning.get(),
         ctrl_rx,
     );
+
+    // `SDR::new` opens in manual gain with no PPM correction; anything else
+    // saved goes through the controller like a keypress would.
+    if cfg.ppm != 0 {
+        let _ = ctrl_tx.send(CtrlSignal::Ppm(cfg.ppm));
+    }
+    if cfg.agc {
+        let _ = ctrl_tx.send(CtrlSignal::AgcOn);
+    }
 
     // The tuner's gain table is discrete and its ceiling is tuner-specific, so
     // the request is rarely what lands. Reflect what the hardware took, and
@@ -395,6 +425,8 @@ fn main() -> Result<(), CustomError> {
         ctrl_tx,
         health,
         speaker,
+        config_path,
+        cfg,
     );
     let _ = tui.run();
 
@@ -407,8 +439,10 @@ fn main() -> Result<(), CustomError> {
 mod freq_arg_tests {
     use super::*;
 
+    const SAVED: (u32, u32) = (90_000_000, 90_350_000);
+
     fn parse(args: &[&str]) -> Result<(u32, u32), String> {
-        start_freqs(args.iter().map(|s| s.to_string()))
+        start_freqs(args.iter().map(|s| s.to_string()), SAVED)
     }
 
     /// Tuned channel only, for the `--freq` cases.
@@ -416,11 +450,19 @@ mod freq_arg_tests {
         parse(args).map(|(_, t)| t)
     }
 
+    /// No flag: whatever was saved (or the defaults, which `main` passes the
+    /// same way).
     #[test]
-    fn defaults_without_the_flag() {
-        let want = (DEFAULT_TUNED_HZ - CHANNEL_OFFSET_HZ, DEFAULT_TUNED_HZ);
-        assert_eq!(parse(&[]), Ok(want));
-        assert_eq!(parse(&["--trace"]), Ok(want));
+    fn uses_the_saved_pair_without_a_flag() {
+        assert_eq!(parse(&[]), Ok(SAVED));
+        assert_eq!(parse(&["--trace"]), Ok(SAVED));
+    }
+
+    #[test]
+    fn the_default_pair_is_valid() {
+        let d = Config::default();
+        assert!(check_freqs(d.center_hz, d.tuned_hz).is_ok());
+        assert_eq!(d.tuned_hz - d.center_hz, CHANNEL_OFFSET_HZ);
     }
 
     /// Decimal MHz must round to the exact Hz, not truncate a hair below it.

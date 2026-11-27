@@ -708,6 +708,11 @@ Gaps in the signal path that exists today, roughly cheapest-first.
       `clap`.
 
 - [ ] **R2.3 Config file + presets** — S
+      **Partly done:** `config.rs` saves every Control panel value to
+      `$XDG_CONFIG_HOME/ferrite-sdr/config.toml` ~1 s after a change (debounced in the UI
+      loop) and on quit, and restores it at startup; flags override, `--no-config` skips
+      it. Hand-rolled flat `key = value` TOML subset, no `serde`/`toml` dependency.
+      Still open: the named station list and presets on the number keys.
       **Why:** last frequency, gain, PPM, volume, and a named station list in a TOML under
       the XDG config dir. Presets on the number keys.
 

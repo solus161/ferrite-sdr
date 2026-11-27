@@ -1,4 +1,5 @@
 use std::io;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -13,6 +14,7 @@ use ratatui::{DefaultTerminal, Frame};
 use sdr_core::spmc::RingConsumer;
 use sdr_core::{control_signal::CtrlSignal, fft::Fft};
 
+use crate::config::Config;
 use crate::log::{self, Level};
 use crate::speaker::Speaker;
 use crate::tui::colors;
@@ -41,6 +43,11 @@ const SIDEBAR: u16 = 30;
 /// How long a status message stays on the bottom bar before the key hints come
 /// back. Long enough to read, short enough that the bar is not stale.
 const STATUS_TTL: Duration = Duration::from_secs(3);
+
+/// How long a change waits before it is written to the config file. Holding
+/// an arrow key on Freq changes it ~30 times a second; this caps the writes at
+/// one a second while still saving soon after the last press.
+const SAVE_DELAY: Duration = Duration::from_secs(1);
 
 pub struct Tui<const SLOTS: usize, const BLOCK: usize, const N: usize> {
     states: Rc<TuiStates>,
@@ -71,6 +78,17 @@ pub struct Tui<const SLOTS: usize, const BLOCK: usize, const N: usize> {
 
     /// Sender of CtrlSignal
     ctrl_tx: Sender<CtrlSignal>,
+
+    /// Where settings are saved; `None` with `--no-config` or no home dir.
+    config_path: Option<PathBuf>,
+    /// What the file holds (the defaults if there is none). The first frame
+    /// compares against it, so startup values that differ — a `--freq`, a gain
+    /// the tuner snapped — are written back a second later.
+    saved: Config,
+    /// When the settings first differed from `saved`, for [`SAVE_DELAY`].
+    dirty_since: Option<Instant>,
+    /// Whether the last save failed, so a broken path warns once, not per second.
+    save_failed: bool,
 }
 
 impl<const SLOTS: usize, const BLOCK: usize, const N: usize> Tui<SLOTS, BLOCK, N> {
@@ -81,6 +99,8 @@ impl<const SLOTS: usize, const BLOCK: usize, const N: usize> Tui<SLOTS, BLOCK, N
         ctrl_tx: Sender<CtrlSignal>,
         health: Health,
         speaker: Speaker,
+        config_path: Option<PathBuf>,
+        saved: Config,
     ) -> Self {
         // Block size must be x*window size
         const { assert!(BLOCK.is_multiple_of(2 * N)) };
@@ -122,6 +142,10 @@ impl<const SLOTS: usize, const BLOCK: usize, const N: usize> Tui<SLOTS, BLOCK, N
             fft: Fft::new(),
             block: [0.0f32; BLOCK],
             ctrl_tx,
+            config_path,
+            saved,
+            dirty_since: None,
+            save_failed: false,
         }
     }
 
@@ -129,7 +153,42 @@ impl<const SLOTS: usize, const BLOCK: usize, const N: usize> Tui<SLOTS, BLOCK, N
         let mut terminal = ratatui::init();
         let res = self.event_loop(&mut terminal);
         ratatui::restore();
+        // Whatever changed in the last second before quitting.
+        self.autosave(true);
         res
+    }
+
+    /// Write the settings once they have differed from the file for
+    /// [`SAVE_DELAY`], or right away with `now`. Cheap when nothing changed:
+    /// one snapshot of fifteen values and a compare, once a frame.
+    fn autosave(&mut self, now: bool) {
+        let Some(path) = self.config_path.as_deref() else {
+            return;
+        };
+        let current = Config::from_states(&self.states);
+        if current == self.saved {
+            self.dirty_since = None;
+            return;
+        }
+        let since = *self.dirty_since.get_or_insert_with(Instant::now);
+        if !now && since.elapsed() < SAVE_DELAY {
+            return;
+        }
+        match current.save(path) {
+            Ok(()) => {
+                self.save_failed = false;
+                debug!("settings saved to {}", path.display());
+            }
+            Err(e) => {
+                if !self.save_failed {
+                    log_warn!("cannot save settings to {}: {e}", path.display());
+                }
+                self.save_failed = true;
+            }
+        }
+        // Even on failure, or a broken path would retry every frame.
+        self.saved = current;
+        self.dirty_since = None;
     }
 
     fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
@@ -140,6 +199,7 @@ impl<const SLOTS: usize, const BLOCK: usize, const N: usize> Tui<SLOTS, BLOCK, N
             if !self.states.paused.get() {
                 self.sample();
             }
+            self.autosave(false);
             self.poll_alert();
             terminal.draw(|f| self.draw(f))?;
 

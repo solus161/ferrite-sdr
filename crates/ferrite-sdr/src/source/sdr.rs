@@ -101,8 +101,9 @@ fn snap_gain_tenths(gains: &[i32], want: i32) -> i32 {
         .unwrap_or(want)
 }
 
-/// Whole dB, for the startup request that comes from a config rather than from
-/// the table.
+/// Whole dB. Only the tests use it now; startup passes tenths, since a saved
+/// gain such as -9.9 dB is not a whole number.
+#[cfg(test)]
 fn snap_gain(gains: &[i32], db: u32) -> i32 {
     snap_gain_tenths(gains, db as i32 * 10)
 }
@@ -191,7 +192,7 @@ impl SDR {
         center_freq: u32,
         tuned_freq: u32,
         bandwidth: u32,
-        gain_db: u32,
+        gain_tenths: i32,
         offset_tuning: bool,
         ctrl_rx: Receiver<CtrlSignal>,
     ) -> Self {
@@ -239,14 +240,14 @@ impl SDR {
         gains.sort_unstable();
         let gains_for_ui = gains.clone();
 
-        let gain = snap_gain(&gains, gain_db);
+        let gain = snap_gain_tenths(&gains, gain_tenths);
         ctl.set_tuner_gain(gain)
             .unwrap_or_else(|_| panic!("{}", CustomError::RtlSetGain(gain).to_string()));
 
         println!(
-            "tuner gain: {:.1} dB (asked {} dB) | supported: {}",
+            "tuner gain: {:.1} dB (asked {:.1} dB) | supported: {}",
             gain as f32 / 10.0,
-            gain_db,
+            gain_tenths as f32 / 10.0,
             gains
                 .iter()
                 .map(|g| format!("{:.1}", *g as f32 / 10.0))
