@@ -24,7 +24,7 @@ use ratatui::widgets::{Block, Widget};
 
 use sdr_core::control_signal::CtrlSignal;
 
-use crate::source::source::clamp_tuned;
+use crate::source::clamp_tuned;
 use crate::tui::colors;
 use crate::tui::tui_states::{TuiStates, TunerMode};
 /// Widest tuning range across the tuners librtlsdr supports, not this device's.
@@ -32,7 +32,7 @@ use crate::tui::tui_states::{TuiStates, TunerMode};
 /// clamps beyond that; clamping here only stops the UI showing a frequency no
 /// tuner could ever reach. Narrowing it to the real device range wants the
 /// tuner type, which `rtlsdr_mt` does not expose.
-const FREQ_RANGE: (u32, u32) = (24_000_000, 1_766_000_000);
+pub(crate) const FREQ_RANGE: (u32, u32) = (24_000_000, 1_766_000_000);
 
 /// ±100 covers any crystal worth using. Signed, because a dongle needing a
 /// *negative* correction is the common case, not the exception.
@@ -71,7 +71,9 @@ pub enum Field {
     Agc,
     Bw,
     Ppm,
-    Squelch,    // Simple power squelch
+    OffsetTuning,
+    IqBal,
+    Squelch, // Simple power squelch
     Volume,
     Mute,
     Deemph,
@@ -80,7 +82,7 @@ pub enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 14] = [
+    const ALL: [Field; 16] = [
         Field::Mode,
         Field::Freq,
         Field::Tuned,
@@ -89,6 +91,8 @@ impl Field {
         Field::Agc,
         Field::Bw,
         Field::Ppm,
+        Field::OffsetTuning,
+        Field::IqBal,
         Field::Volume,
         Field::Mute,
         Field::Squelch,
@@ -117,6 +121,8 @@ impl Field {
             Field::Agc => "AGC",
             Field::Bw => "BW",
             Field::Ppm => "PPM",
+            Field::OffsetTuning => "Offset tuning",
+            Field::IqBal => "IQ bal",
             Field::Volume => "Volume",
             Field::Mute => "Mute",
             Field::Squelch => "Squelch",
@@ -137,6 +143,8 @@ impl Field {
             Field::Agc => on_off(states.agc.get()),
             Field::Bw => fmt_hz(states.bandwidth.get()),
             Field::Ppm => format!("{:+}", states.ppm.get()),
+            Field::OffsetTuning => on_off(states.offset_tuning.get()),
+            Field::IqBal => on_off(states.iq_balance.load(Ordering::Relaxed)),
             Field::Squelch => format!("{} db", states.squelch.load(Ordering::Relaxed)),
             Field::Volume => format!("{}", states.volume.load(Ordering::Relaxed)),
             Field::Mute => on_off(states.muted.load(Ordering::Relaxed)),
@@ -285,6 +293,15 @@ impl Field {
                 Some(CtrlSignal::Ppm(ppm))
             }
 
+            // librtlsdr's hardware offset tuning — moves the tuner's analogue
+            // LO, so it needs the device. The controller logs whether the
+            // tuner accepted it (R820T/R828D refuse).
+            Field::OffsetTuning => {
+                let on = !states.offset_tuning.get();
+                states.offset_tuning.set(on);
+                Some(CtrlSignal::OffsetTuning(on))
+            }
+
             Field::Squelch => {
                 let squelch = (states.squelch.load(Ordering::Relaxed) + dir)
                     .clamp(SQUELCH_RANGE.0, SQUELCH_RANGE.1);
@@ -293,8 +310,18 @@ impl Field {
             }
 
             Field::Volume => {
-                let vol = (states.volume.load(Ordering::Relaxed) as i64 + 5 * dir as i64).clamp(0, 100) as u32;
+                let vol = (states.volume.load(Ordering::Relaxed) as i64 + 5 * dir as i64)
+                    .clamp(0, 100) as u32;
                 states.volume.store(vol, Ordering::Relaxed);
+                None
+            }
+
+            // Pure DSP, read off the atomic once per block: no device round
+            // trip. Off freezes the correction tap rather than resetting it.
+            Field::IqBal => {
+                let on = !states.iq_balance.load(Ordering::Relaxed);
+                states.iq_balance.store(on, Ordering::Relaxed);
+                log_info!("IQ balance {}", on_off(on));
                 None
             }
 
@@ -400,11 +427,11 @@ impl ControlView {
             buf.set_style(area, Style::new().bg(colors::BG_SELECTED));
         }
 
-        // 8 for the label: the longest is 7 (`Squelch`, `De-emph`, `Ceiling`).
-        // Every column spared here goes to the waterfall.
+        // 13 for the label: the longest is `Offset tuning`. `tui_core::SIDEBAR`
+        // is sized from this, so widen both together.
         let [marker, label, value] = Layout::horizontal([
             Constraint::Length(2),
-            Constraint::Length(8),
+            Constraint::Length(13),
             Constraint::Fill(1),
         ])
         .areas(area);
@@ -560,7 +587,7 @@ fn rung(ladder: &[u32], cur: u32, dir: i32) -> u32 {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::source::source::TUNE_SPAN_HZ;
+    use crate::source::sdr::TUNE_SPAN_HZ;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
 
@@ -602,7 +629,26 @@ mod test {
             Arc::new(AtomicU32::new(100)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicI32::new(-30)),
+            Arc::new(AtomicBool::new(true)),
+            false,
         ))
+    }
+
+    /// Hardware offset tuning is a device setting: each press flips it and
+    /// tells the controller.
+    #[test]
+    fn offset_tuning_toggles_and_signals_the_device() {
+        let v = ControlView::new(states(197, -90.0, 0.0), vec![]);
+        assert!(matches!(
+            Field::OffsetTuning.adjust(&v, 1),
+            Some(CtrlSignal::OffsetTuning(true))
+        ));
+        assert!(v.states.offset_tuning.get());
+        assert!(matches!(
+            Field::OffsetTuning.adjust(&v, -1),
+            Some(CtrlSignal::OffsetTuning(false))
+        ));
+        assert!(!v.states.offset_tuning.get());
     }
 
     /// Moving the centre must not change the *offset* between the two.
@@ -726,7 +772,10 @@ mod test {
         let mut buf = Buffer::empty(area);
         v.render(area, &mut buf, true, false);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("Control") && !text.contains("Freq"), "{text:?}");
+        assert!(
+            text.contains("Control") && !text.contains("Freq"),
+            "{text:?}"
+        );
     }
 
     /// The focused row is lifted by a background, not only by its foreground

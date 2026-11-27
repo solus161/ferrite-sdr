@@ -69,12 +69,17 @@ pub struct TuiStates {
     pub bandwidth: Rc<Cell<u32>>,
     /// Signed: most dongles need a negative correction.
     pub ppm: Rc<Cell<i32>>,
+    /// librtlsdr's hardware offset tuning (analogue LO moved ~2 MHz off the
+    /// centre). A device setting, so it travels as `CtrlSignal::OffsetTuning`.
+    pub offset_tuning: Rc<Cell<bool>>,
+    /// I/Q image cancellation, read by the DSP thread once per block.
+    pub iq_balance: Arc<AtomicBool>,
 
     // ── Audio ───────────────────────────────────────────────────────────────
     /// 0..=100, applied in the cpal callback.
     pub volume: Arc<AtomicU32>,
     pub muted: Arc<AtomicBool>,
-    
+
     /// Squelch limit, from -100 to 0 db
     pub squelch: Arc<AtomicI32>,
 
@@ -116,7 +121,9 @@ impl TuiStates {
         ceil_db: f32,
         volumn_scale: Arc<AtomicU32>,
         muted: Arc<AtomicBool>,
-        squelch: Arc<AtomicI32>
+        squelch: Arc<AtomicI32>,
+        iq_balance: Arc<AtomicBool>,
+        offset_tuning: bool,
     ) -> Self {
         Self {
             sample_rate: Rc::new(Cell::new(sample_rate)),
@@ -128,6 +135,8 @@ impl TuiStates {
             agc: Rc::new(Cell::new(true)),
             bandwidth: Rc::new(Cell::new(bandwidth)),
             ppm: Rc::new(Cell::new(ppm)),
+            offset_tuning: Rc::new(Cell::new(offset_tuning)),
+            iq_balance,
             volume: volumn_scale,
             muted,
             squelch,
@@ -175,10 +184,7 @@ pub struct Health {
 }
 
 impl Health {
-    pub fn new(
-        ring_audio_lag: Arc<AtomicIsize>,
-        ring_fft_lag: Arc<AtomicIsize>,
-    ) ->Self {
+    pub fn new(ring_audio_lag: Arc<AtomicIsize>, ring_fft_lag: Arc<AtomicIsize>) -> Self {
         Self {
             ring_audio_lag,
             ring_fft_lag,

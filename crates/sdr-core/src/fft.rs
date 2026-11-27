@@ -49,7 +49,7 @@ impl<const N: usize> Fft<N> {
         // https://www.mathworks.com/help/signal/ref/hann.html
         //
         // FFT requires periodic signal, this one forces sample edges convert to zero.
-        // That will prevent abrupt signal changes around edges. These abrupt changes 
+        // That will prevent abrupt signal changes around edges. These abrupt changes
         // requires extra frequencies/leakages to approximate the original signals.
         let hann_window: [f32; N] = array::from_fn(|k| {
             0.5 * (1.0 - (2.0 * core::f32::consts::PI * k as f32 / N as f32).cos())
@@ -206,5 +206,29 @@ mod tests {
             indexes,
             [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
         );
+    }
+
+    /// A complex tone at +k bins must land at `N/2 + k` only. Its mirror at
+    /// `N/2 - k` has to sit at the numerical floor: an image there would be
+    /// the FFT's fault, not the dongle's I/Q imbalance.
+    #[test]
+    fn complex_tone_has_no_mirror_image() {
+        const N: usize = 2048;
+        for k in [37usize, 100, 500] {
+            let iq: Vec<f32> = (0..N)
+                .flat_map(|n| {
+                    let ph = 2.0 * core::f32::consts::PI * (k * n) as f32 / N as f32;
+                    [0.5 * ph.cos(), 0.5 * ph.sin()]
+                })
+                .collect();
+
+            let mut fft = Fft::<N>::new();
+            let out = fft.push(&iq).expect("one full window");
+
+            let peak = out[N / 2 + k];
+            let mirror = out[N / 2 - k];
+            assert!((peak - (-6.02)).abs() < 0.1, "k={k}: peak {peak} dB");
+            assert!(mirror < -90.0, "k={k}: mirror image at {mirror} dB");
+        }
     }
 }

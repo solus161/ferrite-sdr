@@ -390,7 +390,8 @@ impl<T: Copy + Default, const N: usize, const M: usize> RingConsumer<T, N, M> {
         let ring_head = self.ring.head();
 
         // Update lag
-        self.lag.store((ring_head - seq) as isize, Ordering::Release);
+        self.lag
+            .store((ring_head - seq) as isize, Ordering::Release);
 
         if seq >= ring_head {
             return Err(CustomError::SlowProducer);

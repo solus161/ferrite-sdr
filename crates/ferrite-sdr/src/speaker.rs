@@ -1,5 +1,8 @@
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, atomic::{AtomicU64, AtomicU32, AtomicI32, AtomicBool}};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64},
+};
 
 use cpal::{
     Stream,
@@ -8,7 +11,7 @@ use cpal::{
 
 use sdr_core::spmc::RingConsumer;
 
-use crate::source::source::{AUDIO_CHANNELS, AUDIO_DECIM, CPAL_BLOCK, IQ_SLOTS};
+use crate::source::{AUDIO_CHANNELS, AUDIO_DECIM, CPAL_BLOCK, IQ_SLOTS};
 
 pub struct Speaker {
     stream: Stream,
@@ -37,7 +40,7 @@ impl Speaker {
         volume_scale: Arc<AtomicU32>,
         muted: Arc<AtomicBool>,
         underruns: Arc<AtomicU64>,
-        ) -> Self {
+    ) -> Self {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -131,6 +134,8 @@ impl Speaker {
                     let volume = volume_scale.load(Ordering::Relaxed) as f32 / 100.0;
                     // let muted_flag: f32 = if muted.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
                     let muted_flag = muted.load(Ordering::Relaxed);
+                    let mut left_channel = 0_f32;
+                    let mut right_channel = 0_f32;
                     for frame in data.chunks_mut(channels) {
                         if pos == CPAL_BLOCK {
                             match consumer.read_into(&mut staging) {
@@ -139,7 +144,7 @@ impl Speaker {
                                     started = true;
                                 }
                                 Err(_) => {
-                                    // Error mean sample rate mismatch 
+                                    // Error mean sample rate mismatch
                                     // Bump up underruns for display
                                     if started {
                                         underruns.fetch_add(1, Ordering::Relaxed);
@@ -154,21 +159,24 @@ impl Speaker {
 
                         // The ring is L/R interleaved and CPAL_BLOCK is a
                         // whole number of frames, so `pos` is always on an L.
-                        let (l, r) = (staging[pos] * volume, staging[pos + 1] * volume);
+                        // let (l, r) = (staging[pos] * volume, staging[pos + 1] * volume);
+                        left_channel = staging[pos] * volume;
+                        right_channel = staging[pos + 1] * volume;
                         pos += AUDIO_CHANNELS;
+
                         if muted_flag {
                             frame.fill(0.0);
                         } else {
                             match frame {
                                 // A mono device gets the downmix, which is
                                 // exactly the old (L+R)/2 output.
-                                [m] => *m = 0.5 * (l + r),
+                                [m] => *m = 0.5 * (left_channel + right_channel),
                                 // Front pair carries the programme; anything
                                 // beyond it (centre, LFE, surrounds) stays
                                 // silent rather than doubling L or R.
                                 [fl, fr, rest @ ..] => {
-                                    *fl = l;
-                                    *fr = r;
+                                    *fl = left_channel;
+                                    *fr = right_channel;
                                     rest.fill(0.0);
                                 }
                                 [] => {}
@@ -218,7 +226,11 @@ impl Speaker {
 /// `TRANSITION_BAND` is needed so volume does not changed drastically
 fn squelch_scale(rssi_dbfs_x10: &Arc<AtomicI32>, squelch: &Arc<AtomicI32>) -> f32 {
     // It's 5.0 db but x10 to match with RSSI dbfs x10
-    const TRANSITION_BAND: i32 = 50;    
+    const TRANSITION_BAND: i32 = 50;
     let squelch_start = squelch.load(Ordering::Relaxed) * 10 - TRANSITION_BAND;
-    rssi_dbfs_x10.load(Ordering::Relaxed).saturating_sub(squelch_start).clamp(0, TRANSITION_BAND) as f32 / TRANSITION_BAND as f32
+    rssi_dbfs_x10
+        .load(Ordering::Relaxed)
+        .saturating_sub(squelch_start)
+        .clamp(0, TRANSITION_BAND) as f32
+        / TRANSITION_BAND as f32
 }

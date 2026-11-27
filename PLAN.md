@@ -486,6 +486,49 @@ to APT and AIS as any amount of DSP. And if decoding turns out to be the interes
 an R820T dongle (24 – 1766 MHz, 49.6 dB) re-opens ADS-B, GSM 1800 and comfortable 433/868
 work for the price of an evening's coffee. Neither is a code change; both outrank one.
 
+#### Internal spurs: the "two columns" near 57.6 MHz (investigated 2026-11-27)
+
+**Symptom.** With the centre near 57.6 MHz the spectrum shows two columns: a thin one fixed
+at exactly 57.600 MHz and a fatter one that moves the *opposite* way as the centre slides;
+they meet and vanish when the centre is 57.6. IQ bal changes nothing; lower gain dims the
+fat one rather than shortening it. SDR++ (at the centre it was set to) shows only the thin
+one. It looked like an IQ image. **It is not one, and it is not a ferrite bug.**
+
+**Cause — both are generated inside the dongle:**
+
+| Column | Formula (offset from centre `LO`) | What |
+|---|---|---|
+| thin, fixed | `2·28.8 − LO` | 2nd harmonic of the RTL2832U's 28.8 MHz crystal, a real tone at 57.6 MHz |
+| fat, moving | `−(6·28.8 − 3·LO)` | the switching mixer's **3rd LO harmonic** beats with the crystal's **6th harmonic** (172.8 MHz); a quadrature mixer's 3rd-harmonic response is spectrally inverted, hence the sign flip and 3× speed |
+| weak relatives | `+(10·28.8 − 5·LO)`, `−(14·28.8 − 7·LO)` | same mechanism at the 5th (not inverted) and 7th (inverted) LO harmonics |
+
+"Fat" because the 3rd LO harmonic triples the LO's phase noise. It only appears with the
+centre within ~±400 kHz of 57.6 MHz — elsewhere `3·LO − 172.8` falls outside the ±1.2 MHz view.
+
+**Evidence** (`--iq-burst` dumps analysed with `tools/burst_spectrum.py`, gain 19.7 dB):
+
+| Centre | Predicted fat / thin | Measured |
+|---|---|---|
+| 57.45 | −450 / +150 kHz | −450 (−24.6 dB) / +150 (−26.5 dB); also +750 (5th) |
+| 57.50 | −300 / +100 kHz | −300 (−24.5 dB) / +100 (−27.0 dB); +500 (5th), −700 (7th) |
+| 58.00 | +1200 (band edge) / −400 kHz | −400 only in band; a −33.6 dB line at the ±1.2 MHz edge |
+
+In every capture the mirror bins sit at the noise floor (no image), and the raw `u8` bytes
+match the post-DC/balancer FFT input to within a dB — so the products arrive from the dongle
+as they are. The `IqBalancer` does work (measured IRR −33 → −68 dB on the band average from
+`--iq-csv`), but the dongle's native image (~−33 dB) was never what was on screen.
+
+**What to do.** Hardware artefact; no clean software removal. Keep the centre ≥ ~400 kHz from
+57.6 MHz and reach the channel with the digital tuning, e.g. `--center 58.0 --freq 57.7`.
+The fixed 57.6 MHz spur stays regardless; a channel within ~100 kHz of it may pick it up.
+The same mechanism can appear wherever `n·LO` lands near a multiple of 28.8 MHz — a possible
+later feature is choosing the LO offset automatically to keep `n·LO − m·28.8` out of view.
+
+**Tooling added for this:** `--center <MHz>` (set the LO directly; `--freq` sets the channel,
+LO 350 kHz below), `--iq-csv` (~20 rows/s of raw/centred/DC/balanced IQ plus imbalance
+stats), `--iq-burst` (one contiguous 8192-sample block/s, all stages), and
+`tools/burst_spectrum.py` (averaged spectrum per stage with each peak's mirror level).
+
 ### Tier 1 — finish the receiver (P0)
 
 Gaps in the signal path that exists today, roughly cheapest-first.
@@ -902,6 +945,11 @@ atomic and is rendered by the UI thread, with [`UNMEASURED`] where nothing has w
       agrees with the 127.4 empirical centring constant in `dsp::center_iq`.
 
 - [ ] **R5.8 IQ imbalance correction and an IRR meter** — M
+      **Partly done:** `IqBalancer` in `sdr-core/src/dsp.rs` (blind circularity-based, one
+      complex tap `y = x + w·conj(x)`), between `IqDcBlocker` and `Xlator` in
+      `source/dsp.rs`, toggled by the Control panel's *IQ bal* row. Measured IRR −33 → −68 dB
+      offline from `--iq-csv`. Still open: the on-screen IRR meter. Note the "ghost" that
+      prompted this turned out to be an internal spur, not an image — see §8.0 *Internal spurs*.
       **Why:** once R5.7 measures it, correcting it is roughly ten lines, and it removes the
       mirror-image ghosts that otherwise appear symmetric about DC. The meter is the proof.
       **What:** amplitude and phase correction applied per sample; an image-rejection-ratio

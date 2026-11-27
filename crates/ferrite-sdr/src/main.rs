@@ -12,8 +12,9 @@ mod tui;
 
 use sdr_core::{control_signal::CtrlSignal, exceptions::CustomError, spmc::RingProducer};
 
-use crate::source::source::Source;
-use crate::source::source::{CPAL_BLOCK, IQ_BLOCK, IQ_SLOTS, OFFSET_TUNING_HZ};
+#[allow(unused_imports)] // RawFlow: swap it in below for dev A/B
+use crate::source::{AudioChain, CPAL_BLOCK, DSPFlow, IQ_BLOCK, IQ_SLOTS, OFFSET_TUNING_HZ, RawFlow, SDR};
+use crate::source::sdr::TUNE_SPAN_HZ;
 use crate::speaker::Speaker;
 use crate::tui::{tui_core::Tui, tui_states::Health, tui_states::TuiStates};
 
@@ -40,24 +41,94 @@ const FFT_N: usize = 2048;
 /// Where `--trace` writes when it is given no path.
 const DEFAULT_TRACE_PATH: &str = "ferrite-sdr.log";
 
-/// `--trace [path]` → `Some(path)`, absent → `None`. The path is optional, so
+/// Where `--iq-csv` writes when it is given no path.
+const DEFAULT_IQ_CSV_PATH: &str = "ferrite-iq.csv";
+
+/// Where `--iq-burst` writes when it is given no path.
+const DEFAULT_IQ_BURST_PATH: &str = "ferrite-burst.csv";
+
+/// `--flag [path]` → `Some(path)`, absent → `None`. The path is optional, so
 /// the next argument counts as one only when it is not itself a flag.
-fn trace_path() -> Option<PathBuf> {
+fn optional_path(flag: &str, default: &str) -> Option<PathBuf> {
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
-        if arg == "--trace" {
+        if arg == flag {
             let path = args
                 .next_if(|next| !next.starts_with('-'))
-                .unwrap_or_else(|| DEFAULT_TRACE_PATH.into());
+                .unwrap_or_else(|| default.into());
             return Some(path.into());
         }
     }
     None
 }
 
+/// Channel demodulated at startup when `--freq` is not given.
+const DEFAULT_TUNED_HZ: u32 = 91_000_000;
+
+/// `<flag> <MHz>` → Hz, e.g. `--freq 57.450` → 57_450_000. `None` when absent.
+fn mhz_arg(args: &[String], flag: &str) -> Result<Option<u32>, String> {
+    let Some(at) = args.iter().position(|a| a == flag) else {
+        return Ok(None);
+    };
+    let raw = args
+        .get(at + 1)
+        .ok_or_else(|| format!("{flag} needs a value in MHz, e.g. {flag} 91.5"))?;
+    let mhz: f64 = raw
+        .parse()
+        .map_err(|_| format!("{flag}: '{raw}' is not a number of MHz"))?;
+    // f64 and a round, so 57.450 is exactly 57_450_000 rather than 57_449_999.
+    let hz = (mhz * 1e6).round();
+    if !(0.0..=u32::MAX as f64).contains(&hz) {
+        return Err(format!("{flag}: {mhz} MHz is out of range"));
+    }
+    Ok(Some(hz as u32))
+}
+
+/// Startup `(center, tuned)` in Hz from `--center <MHz>` and `--freq <MHz>`.
+///
+/// - `--freq` alone sets the *channel*; the LO sits `OFFSET_TUNING_HZ` below it
+///   so the station does not open on the DC spike (same as the default).
+/// - `--center` alone sets the LO; the channel sits `OFFSET_TUNING_HZ` above.
+/// - Both set each directly; the channel must be within `TUNE_SPAN_HZ` of the LO.
+///
+/// Both have to land inside the Control panel's `FREQ_RANGE`, or the first
+/// ←/→ press would clamp the centre and drag the channel with it.
+fn start_freqs(args: impl IntoIterator<Item = String>) -> Result<(u32, u32), String> {
+    let args: Vec<String> = args.into_iter().collect();
+    let center = mhz_arg(&args, "--center")?;
+    let tuned = mhz_arg(&args, "--freq")?;
+    let (center, tuned) = match (center, tuned) {
+        (Some(c), Some(t)) => (c, t),
+        (Some(c), None) => (c, c.saturating_add(OFFSET_TUNING_HZ)),
+        (None, Some(t)) => (t.saturating_sub(OFFSET_TUNING_HZ), t),
+        (None, None) => (DEFAULT_TUNED_HZ - OFFSET_TUNING_HZ, DEFAULT_TUNED_HZ),
+    };
+    let (lo, hi) = tui::control_view::FREQ_RANGE;
+    let mhz = |hz: u32| hz as f64 / 1e6;
+    for (name, hz) in [("centre", center), ("tuned", tuned)] {
+        if !(lo..=hi).contains(&hz) {
+            return Err(format!(
+                "{name} {:.3} MHz is outside {:.3}–{:.3} MHz",
+                mhz(hz),
+                mhz(lo),
+                mhz(hi)
+            ));
+        }
+    }
+    if tuned.abs_diff(center) > TUNE_SPAN_HZ {
+        return Err(format!(
+            "tuned {:.3} MHz is more than {:.3} MHz from centre {:.3} MHz",
+            mhz(tuned),
+            mhz(TUNE_SPAN_HZ),
+            mhz(center)
+        ));
+    }
+    Ok((center, tuned))
+}
+
 fn main() -> Result<(), CustomError> {
     // First, so anything that logs during setup — and any panic — is captured.
-    let trace = trace_path();
+    let trace = optional_path("--trace", DEFAULT_TRACE_PATH);
     if let Err(e) = log::init(trace.as_deref()) {
         eprintln!("--trace: cannot open {}: {e}", trace.unwrap().display());
         std::process::exit(1);
@@ -65,6 +136,11 @@ fn main() -> Result<(), CustomError> {
     if let Some(p) = &trace {
         println!("tracing to {}", p.display());
     }
+
+    let (center, tuned) = start_freqs(std::env::args().skip(1)).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
 
     // ── Device discovery ────────────────────────────────────────────────────
     println!("===RTL-SDR devices===");
@@ -138,6 +214,9 @@ fn main() -> Result<(), CustomError> {
 
     */
 
+    // For IQ stream, blocking to backpressure to SDR
+    let mut producer_iq = RingProducer::<u8, IQ_SLOTS, IQ_BLOCK>::new(true);
+
     // For speaker
     let producer_audio = RingProducer::<f32, IQ_SLOTS, CPAL_BLOCK>::new(false);
 
@@ -146,6 +225,9 @@ fn main() -> Result<(), CustomError> {
 
     // Ring for TUI: spectrograme, etc., required u8 of raw IQ
     // let producer_iq = RingProducer::<u8, IQ_SLOTS, IQ_BLOCK>::new(false);
+
+    // A consumer for dsp
+    let consumer_iq = producer_iq.subscribe();
 
     // A consumer for cpal/audio stream
     let consumer_audio = producer_audio.subscribe();
@@ -157,15 +239,14 @@ fn main() -> Result<(), CustomError> {
     let (ctrl_tx, ctrl_rx) = channel::<CtrlSignal>();
 
     // Health states is shared accross threads: source, fft, cpal, etc
-    let health = Health::new(
-        consumer_audio.lag(),
-        consumer_fft.lag(),
-    );
+    let health = Health::new(consumer_audio.lag(), consumer_fft.lag());
 
     let volumn_scale = Arc::new(AtomicU32::new(100));
     let muted = Arc::new(AtomicBool::new(false));
-    let rssi_dbfs_x10 = health.rssi_dbfs_x10.clone();
-    
+
+    // I/Q image cancellation, on by default. Toggled from the Control panel.
+    let iq_balance = Arc::new(AtomicBool::new(true));
+
     // Squelch's open threshold
     let squelch = Arc::new(AtomicI32::new(-30));
 
@@ -175,15 +256,15 @@ fn main() -> Result<(), CustomError> {
         volumn_scale.clone(),
         muted.clone(),
         health.underruns.clone(),
-        );
+    );
     let rtl_rate = speaker.rtl_rate;
 
     // Some initial states
     let states = TuiStates::new(
         speaker.rtl_rate,
         speaker.audio_rate,
-        91_000_000 - OFFSET_TUNING_HZ,
-        91_000_000,
+        center,
+        tuned,
         DEFAULT_STEP_HZ,
         DEFAULT_GAIN_TENTHS,
         300_000,
@@ -192,15 +273,25 @@ fn main() -> Result<(), CustomError> {
         0.0,
         volumn_scale,
         muted,
-        squelch,
+        squelch.clone(),
+        iq_balance.clone(),
+        // `--offset-tuning`: start with librtlsdr's hardware offset tuning on.
+        // Also a Control panel toggle ("Offset tuning").
+        std::env::args().any(|a| a == "--offset-tuning"),
     );
 
-    let source = Source::new(
+    // DSP
+    let dsp = DSPFlow::new_boxed(squelch);
+    // Dev A/B: no filters at all, demod + keep every 50th sample.
+    // let dsp = RawFlow::new_boxed();
+
+    let source = SDR::new(
         rtl_rate,
         states.center_freq.get(),
         states.tuned_freq.get(),
         states.bandwidth.get(),
         (DEFAULT_GAIN_TENTHS / 10).max(0) as u32,
+        states.offset_tuning.get(),
         ctrl_rx,
     );
 
@@ -236,18 +327,67 @@ fn main() -> Result<(), CustomError> {
         }
     };
 
-    let (source_handle, ctrl_handle) = source.start_receive(
-        producer_audio,
-        producer_fft,
-        states.squelch.clone(),
-        rssi_dbfs_x10,
-        health.stereo.clone(),
-        health.pilot_x10.clone(),
-        )?;
-
     // Let's run the whole thing. The TUI takes the speaker after starting it,
     // because pausing has to stop the audio stream too.
+
+    // DSP goes first, consumes itself, return JoinHandler for SDR
+    // no IQ yet, to DSP will park till waken up by SDR
+    // `--iq-csv [path]`: slow CSV tap on the IQ front end, see `source::iq_csv`.
+    let iq_tap = match optional_path("--iq-csv", DEFAULT_IQ_CSV_PATH) {
+        None => None,
+        Some(p) => match source::iq_csv::start(&p, source.sample_rate) {
+            Ok((tap, _writer)) => {
+                log_info!("IQ log to {}", p.display());
+                Some(tap)
+            }
+            Err(e) => {
+                log_error!("--iq-csv: cannot open {}: {e}", p.display());
+                None
+            }
+        },
+    };
+
+    // `--iq-burst [path]`: one contiguous block a second, every stage up to
+    // the FFT tap. The writer is not joined on exit, so the last burst may be
+    // cut short; complete ones have exactly 8192 rows.
+    let burst_tap = match optional_path("--iq-burst", DEFAULT_IQ_BURST_PATH) {
+        None => None,
+        Some(p) => match source::iq_csv::start_burst(&p, source.sample_rate) {
+            Ok((tap, _writer)) => {
+                log_info!("IQ bursts to {}", p.display());
+                Some(tap)
+            }
+            Err(e) => {
+                log_error!("--iq-burst: cannot open {}: {e}", p.display());
+                None
+            }
+        },
+    };
+
+    let consumer_iq_cursor = consumer_iq.cursor();
+    let handle_dsp = dsp.start(
+        consumer_iq,
+        producer_audio,
+        producer_fft,
+        source.control_gate(),
+        source.xlator_offset.clone(),
+        source.sample_rate,
+        health.stereo.clone(),
+        health.rssi_dbfs_x10.clone(),
+        health.pilot_x10.clone(),
+        iq_balance,
+        iq_tap,
+        burst_tap,
+    )?;
+    producer_iq.add_consumer(handle_dsp, consumer_iq_cursor);
+
+    // Then SDR runs
+    let (source_handle, ctrl_handle) = source.start_receive(producer_iq)?;
+
+    // Speaker plays
     speaker.play()?;
+
+    // TUI setups and renders
     let tui = Tui::<IQ_SLOTS, IQ_BLOCK, FFT_N>::new(
         states,
         gain_table,
@@ -261,4 +401,69 @@ fn main() -> Result<(), CustomError> {
     let _ = source_handle.join();
     let _ = ctrl_handle.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod freq_arg_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<(u32, u32), String> {
+        start_freqs(args.iter().map(|s| s.to_string()))
+    }
+
+    /// Tuned channel only, for the `--freq` cases.
+    fn tuned(args: &[&str]) -> Result<u32, String> {
+        parse(args).map(|(_, t)| t)
+    }
+
+    #[test]
+    fn defaults_without_the_flag() {
+        let want = (DEFAULT_TUNED_HZ - OFFSET_TUNING_HZ, DEFAULT_TUNED_HZ);
+        assert_eq!(parse(&[]), Ok(want));
+        assert_eq!(parse(&["--trace"]), Ok(want));
+    }
+
+    /// Decimal MHz must round to the exact Hz, not truncate a hair below it.
+    #[test]
+    fn parses_decimal_mhz_exactly() {
+        assert_eq!(tuned(&["--freq", "57.450"]), Ok(57_450_000));
+        assert_eq!(tuned(&["--trace", "x.log", "--freq", "91.5"]), Ok(91_500_000));
+        assert_eq!(tuned(&["--freq", "100"]), Ok(100_000_000));
+    }
+
+    #[test]
+    fn freq_alone_puts_lo_below_the_channel() {
+        assert_eq!(parse(&["--freq", "57.8"]), Ok((57_450_000, 57_800_000)));
+    }
+
+    #[test]
+    fn center_alone_puts_channel_above_the_lo() {
+        assert_eq!(parse(&["--center", "57.6"]), Ok((57_600_000, 57_950_000)));
+    }
+
+    #[test]
+    fn center_and_freq_set_each_directly() {
+        assert_eq!(
+            parse(&["--center", "57.0", "--freq", "57.6"]),
+            Ok((57_000_000, 57_600_000))
+        );
+        assert_eq!(
+            parse(&["--freq", "57.6", "--center", "57.6"]),
+            Ok((57_600_000, 57_600_000))
+        );
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        assert!(parse(&["--freq"]).is_err());
+        assert!(parse(&["--freq", "abc"]).is_err());
+        assert!(parse(&["--center"]).is_err());
+        assert!(parse(&["--center", "-5"]).is_err());
+        // Below the range once the LO offset is taken off.
+        assert!(parse(&["--freq", "24.1"]).is_err());
+        assert!(parse(&["--freq", "2000"]).is_err());
+        assert!(parse(&["--center", "20"]).is_err());
+        // Channel out of the LO's reach.
+        assert!(parse(&["--center", "57.0", "--freq", "58.5"]).is_err());
+    }
 }

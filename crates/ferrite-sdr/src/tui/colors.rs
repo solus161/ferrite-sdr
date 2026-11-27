@@ -31,12 +31,8 @@ use ratatui::widgets::{Block, Borders};
 const fn to_array_f32(color: &Color) -> [f32; 3] {
     let mut output = [0.0_f32; 3];
     let rgb = match color {
-        Color::Rgb(r, g , b) => Some((
-            *r as f32,
-            *g as f32,
-            *b as f32,
-        )),
-        _ => None
+        Color::Rgb(r, g, b) => Some((*r as f32, *g as f32, *b as f32)),
+        _ => None,
     };
     let (r, g, b) = rgb.expect("cannot extract rgb");
     output[0] = r;
@@ -49,31 +45,31 @@ const fn to_array_f32(color: &Color) -> [f32; 3] {
 // The palette verbatim. Const, and already `Color`, so a use site costs nothing
 // and cannot fail — a hex string would need parsing at every call.
 
-pub const BG_VOID: Color = Color::Rgb(0x01, 0x01, 0x01);            // #010101
-pub const BG_PRIMARY: Color = Color::Rgb(0x07, 0x14, 0x1A);         // #07141A
-pub const BG_PANEL: Color = Color::Rgb(0x10, 0x10, 0x10);           // #101010
-pub const BG_PANEL_ALT: Color = Color::Rgb(0x11, 0x1F, 0x23);       // #111F23
-pub const BG_ELEVATED: Color = Color::Rgb(0x16, 0x2D, 0x32);        // #162D32
+pub const BG_VOID: Color = Color::Rgb(0x01, 0x01, 0x01); // #010101
+pub const BG_PRIMARY: Color = Color::Rgb(0x07, 0x14, 0x1A); // #07141A
+pub const BG_PANEL: Color = Color::Rgb(0x10, 0x10, 0x10); // #101010
+pub const BG_PANEL_ALT: Color = Color::Rgb(0x11, 0x1F, 0x23); // #111F23
+pub const BG_ELEVATED: Color = Color::Rgb(0x16, 0x2D, 0x32); // #162D32
 
-pub const CYAN_MUTED: Color = Color::Rgb(0x1D, 0x40, 0x48);         // #1D4048
-pub const CYAN_MID: Color = Color::Rgb(0x25, 0x54, 0x5D);           // #25545D
-pub const CYAN_BASE: Color = Color::Rgb(0x30, 0x68, 0x74);          // #306874
-pub const CYAN_BRIGHT: Color = Color::Rgb(0x4F, 0x9C, 0xAB);        // #4F9CAB
-pub const CYAN_LIGHT: Color = Color::Rgb(0x68, 0x97, 0xA0);         // #6897A0
-pub const CYAN_GLOW: Color = Color::Rgb(0xB1, 0xEF, 0xF2);          // #B1EFF2
-pub const CYAN_HIGHLIGHT: Color = Color::Rgb(0xC8, 0xF6, 0xF6);     // #C8F6F6
+pub const CYAN_MUTED: Color = Color::Rgb(0x1D, 0x40, 0x48); // #1D4048
+pub const CYAN_MID: Color = Color::Rgb(0x25, 0x54, 0x5D); // #25545D
+pub const CYAN_BASE: Color = Color::Rgb(0x30, 0x68, 0x74); // #306874
+pub const CYAN_BRIGHT: Color = Color::Rgb(0x4F, 0x9C, 0xAB); // #4F9CAB
+pub const CYAN_LIGHT: Color = Color::Rgb(0x68, 0x97, 0xA0); // #6897A0
+pub const CYAN_GLOW: Color = Color::Rgb(0xB1, 0xEF, 0xF2); // #B1EFF2
+pub const CYAN_HIGHLIGHT: Color = Color::Rgb(0xC8, 0xF6, 0xF6); // #C8F6F6
 
-pub const ORANGE_DIM: Color = Color::Rgb(0x50, 0x3D, 0x26);         // #503D26
-pub const ORANGE_BASE: Color = Color::Rgb(0xCE, 0x7C, 0x34);        // #CE7C34
-pub const ORANGE_GLOW: Color = Color::Rgb(0xFD, 0xCE, 0x95);        // #FDCE95
-pub const ORANGE_DANGER: Color = Color::Rgb(0xFE, 0x51, 0x29);      // #fe5129
+pub const ORANGE_DIM: Color = Color::Rgb(0x50, 0x3D, 0x26); // #503D26
+pub const ORANGE_BASE: Color = Color::Rgb(0xCE, 0x7C, 0x34); // #CE7C34
+pub const ORANGE_GLOW: Color = Color::Rgb(0xFD, 0xCE, 0x95); // #FDCE95
+pub const ORANGE_DANGER: Color = Color::Rgb(0xFE, 0x51, 0x29); // #fe5129
 
-pub const GREY_MID: Color = Color::Rgb(0x38, 0x3A, 0x38);           // #383A38
-pub const GREY_LIGHT: Color = Color::Rgb(0x56, 0x5B, 0x5A);         // #565B5A
-pub const WHITE_DIM: Color = Color::Rgb(0xE7, 0xE9, 0xE9);          // #E7E9E9
-pub const WHITE: Color = Color::Rgb(0xF2, 0xF3, 0xF3);              // #F2F3F3
-pub const WHITE_BRIGHT: Color = Color::Rgb(0xFD, 0xFD, 0xFD);       // #FDFDFD
-pub const YELLOW_BRIGHT: Color = Color::Rgb(0xEE, 0xC4, 0x3A);      // #eec43a
+pub const GREY_MID: Color = Color::Rgb(0x38, 0x3A, 0x38); // #383A38
+pub const GREY_LIGHT: Color = Color::Rgb(0x56, 0x5B, 0x5A); // #565B5A
+pub const WHITE_DIM: Color = Color::Rgb(0xE7, 0xE9, 0xE9); // #E7E9E9
+pub const WHITE: Color = Color::Rgb(0xF2, 0xF3, 0xF3); // #F2F3F3
+pub const WHITE_BRIGHT: Color = Color::Rgb(0xFD, 0xFD, 0xFD); // #FDFDFD
+pub const YELLOW_BRIGHT: Color = Color::Rgb(0xEE, 0xC4, 0x3A); // #eec43a
 
 // ── Roles ───────────────────────────────────────────────────────────────────
 // Three groups, and which one a thing belongs to is decided by its *state*, not
@@ -192,7 +188,6 @@ pub const ALERT_WARN_FG: Color = ORANGE_BASE;
 pub const ALERT_ERROR_FG: Color = BG_VOID;
 pub const ALERT_ERROR_BG: Color = ORANGE_BASE;
 
-
 // ── Data ────────────────────────────────────────────────────────────────────
 
 /// A cell the waterfall has no data for.
@@ -281,14 +276,24 @@ pub fn pane_card() -> Style {
 /// Open, the title gets a `▾`, and `▲`/`▼` on the bottom border say there are
 /// rows scrolled off above or below: on a short screen the list is clipped,
 /// and without a mark you cannot tell a clipped list from a short one.
-pub fn pane_block<'a>(title: &'a str, focused: bool, open: bool, above: bool, below: bool) -> Block<'a> {
+pub fn pane_block<'a>(
+    title: &'a str,
+    focused: bool,
+    open: bool,
+    above: bool,
+    below: bool,
+) -> Block<'a> {
     let base = |b: Block<'a>| {
         b.style(pane_card())
             .title_style(pane_title())
             .border_style(pane_border(focused))
     };
     if !open {
-        return base(Block::new().borders(Borders::TOP).title(format!("\u{25b8} {title}")));
+        return base(
+            Block::new()
+                .borders(Borders::TOP)
+                .title(format!("\u{25b8} {title}")),
+        );
     }
 
     let mut block = base(Block::bordered().title(format!("\u{25be} {title}")));

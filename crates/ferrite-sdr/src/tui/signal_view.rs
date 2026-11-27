@@ -4,10 +4,10 @@
 //! are stored at full bin resolution and folded onto columns at render time, so
 //! a terminal resize re-folds the existing history instead of discarding it.
 
+use std::array;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::array;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -20,8 +20,8 @@ use ratatui::widgets::{Block, Widget};
 // carrier the same shade as a warning. Monotonicity in lightness — what keeps
 // a weak signal legible against the noise floor — is asserted by the tests
 // over there.
-use crate::tui::colors::{self, SPECTRUM_STOPS as STOPS};
 use super::tui_core::FRAME;
+use crate::tui::colors::{self, SPECTRUM_STOPS as STOPS};
 
 /// Upper-half block. The foreground paints the top half of the cell and the
 /// background the bottom, so every terminal row carries two waterfall lines.
@@ -38,12 +38,7 @@ const EIGHT_BLOCK: [char; 8] = [
 /// for eight-dot braille and is dots 7 and 8, so it does not continue the
 /// pattern. Deriving the bit arithmetically instead of tabulating it puts the
 /// bottom row in the wrong column and shears the whole trace.
-const BRAILLE_DOTS: [[u8; 2]; 4] = [
-    [0x01, 0x08],
-    [0x02, 0x10],
-    [0x04, 0x20],
-    [0x40, 0x80],
-];
+const BRAILLE_DOTS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
 
 /// U+2800 BRAILLE PATTERN BLANK. The 256 patterns are laid out so that the code
 /// point is the base plus the dot bits, which is why the table above can be
@@ -216,7 +211,8 @@ impl SignalView {
             ceil_db: (ceil_db, ceil_db_old),
             water_xaxis_labels: [0.0; FREQ_MARKS],
             water_yaxis_labels: array::from_fn(|_| 0.0f32),
-            spec_yaxis_labels: array::from_fn(|_| 0.0f32), waterfall_height: 0.0,
+            spec_yaxis_labels: array::from_fn(|_| 0.0f32),
+            waterfall_height: 0.0,
             style: SpectrumStyle::BrailleFill,
         };
 
@@ -254,7 +250,9 @@ impl SignalView {
             return None;
         }
         let t = (hz as f32 - self.center_freq.0.get() as f32) / fs + 0.5;
-        (0.0..1.0).contains(&t).then(|| ((t * width as f32) as u16).min(width - 1))
+        (0.0..1.0)
+            .contains(&t)
+            .then(|| ((t * width as f32) as u16).min(width - 1))
     }
 
     /// The centre and channel markers, on their own row.
@@ -479,8 +477,8 @@ impl SignalView {
             Self::gen_axis_labels_bound(
                 0.0,
                 -1.0 * self.waterfall_height * 2.0 * FRAME.as_secs_f32(), // a row is actually filled in 2 ticks
-                &mut self.water_yaxis_labels[..],                
-                );
+                &mut self.water_yaxis_labels[..],
+            );
         }
     }
 
@@ -867,7 +865,11 @@ mod braille_tests {
         let mut buf = Buffer::empty(area);
         v.render_spectrum_yaxis(area, &mut buf);
 
-        assert_eq!(row_text(&buf, 0, w), "   0\u{2524}", "ceiling tops the axis");
+        assert_eq!(
+            row_text(&buf, 0, w),
+            "   0\u{2524}",
+            "ceiling tops the axis"
+        );
         assert_eq!(
             row_text(&buf, h - 1, w),
             " -90\u{2524}",
@@ -946,7 +948,10 @@ mod braille_tests {
         // Border top and bottom, the spectrum, the cursor strip and the
         // frequency row: 20 - 2 - 5 - 1 - 1.
         assert_eq!(l.water.height, 11);
-        assert_eq!(l.water_axis.height, l.water.height, "gutter tracks the plot");
+        assert_eq!(
+            l.water_axis.height, l.water.height,
+            "gutter tracks the plot"
+        );
         assert_eq!(l.water_axis.width, Y_AXIS_WIDTH);
     }
 
@@ -981,8 +986,7 @@ mod braille_tests {
             let last = row.rfind(|c: char| !c.is_whitespace()).unwrap();
 
             assert_eq!(
-                first,
-                l.freq_axis.x as usize,
+                first, l.freq_axis.x as usize,
                 "w={w}: first label is not flush with the plot's left edge: {row:?}"
             );
             assert_eq!(
@@ -1028,7 +1032,10 @@ mod braille_tests {
                     "w={w}: two labels ran together as {chunk:?} in {row:?}"
                 );
             }
-            assert!(row.contains("91.00"), "w={w}: the centre must always show: {row:?}");
+            assert!(
+                row.contains("91.00"),
+                "w={w}: the centre must always show: {row:?}"
+            );
         }
     }
 
@@ -1130,7 +1137,10 @@ mod braille_tests {
         let mid = (0.5 * w) as u16;
         let off = ((TUNED - CENTER) as f32 / FS as f32 + 0.5) * w;
         let chan = off as u16;
-        assert!(chan > mid, "the channel is above the centre, so it draws right of it");
+        assert!(
+            chan > mid,
+            "the channel is above the centre, so it draws right of it"
+        );
 
         for (x, colour, what) in [
             (mid, colors::CURSOR_CENTER, "centre"),
@@ -1158,7 +1168,11 @@ mod braille_tests {
         assert_eq!(l.cursor.height, 1);
         assert_eq!(l.cursor.x, l.spec.x);
         assert_eq!(l.cursor.width, l.spec.width);
-        assert_eq!(l.cursor.y, l.spec.y + l.spec.height, "sits under the spectrum");
+        assert_eq!(
+            l.cursor.y,
+            l.spec.y + l.spec.height,
+            "sits under the spectrum"
+        );
         assert_eq!(l.cursor.y + 1, l.freq_axis.y, "and directly above the axis");
     }
 }
@@ -1186,6 +1200,3 @@ impl Widget for &SignalView {
         self.render_waterfall(l.water, buf);
     }
 }
-
-
-

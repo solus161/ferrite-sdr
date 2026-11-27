@@ -34,6 +34,12 @@ pub enum CtrlSignal {
     AgcOn,
     /// Signed: most dongles need a negative correction.
     Ppm(i32),
+    /// librtlsdr's hardware offset tuning: the tuner's analogue LO moves away
+    /// from the centre and the RTL2832 shifts the band back digitally. Moves
+    /// the LO's harmonic mixing products (and the zero-IF DC spike and image)
+    /// out of view; see PLAN.md §8.0 *Internal spurs*. Not the same thing as
+    /// the software `Xlator` offset between centre and tuned channel.
+    OffsetTuning(bool),
     /// Stop streaming from the dongle. The controller cancels the async read;
     /// the reader thread parks until [`Resume`](CtrlSignal::Resume) or
     /// [`Quit`](CtrlSignal::Quit). Device settings sent while paused still

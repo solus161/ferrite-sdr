@@ -14,9 +14,9 @@ use sdr_core::spmc::RingConsumer;
 use sdr_core::{control_signal::CtrlSignal, fft::Fft};
 
 use crate::log::{self, Level};
+use crate::speaker::Speaker;
 use crate::tui::colors;
 use crate::tui::control_view::{self, ControlView};
-use crate::speaker::Speaker;
 use crate::tui::help_view::HelpView;
 use crate::tui::info_view::InfoView;
 use crate::tui::status_bar::StatusBar;
@@ -34,10 +34,9 @@ pub const FRAME: Duration = Duration::from_millis(33);
 /// resolution is the product. At 200 columns a 30 % split would spend 60 of
 /// them on `Freq 91.500 MHz`.
 ///
-/// 24 is the narrowest that still fits a Control row — marker 2, label 8,
-/// value up to `1766.000 MHz` (12), border 2. On a 70-column screen that is
-/// six more columns of waterfall than the old 30.
-const SIDEBAR: u16 = 24;
+/// 30 fits a Control row — marker 2, label 13 (`Offset tuning`), a 1-column
+/// gap, value up to `1766.000 MHz` (12), border 2.
+const SIDEBAR: u16 = 30;
 
 /// How long a status message stays on the bottom bar before the key hints come
 /// back. Long enough to read, short enough that the bar is not stale.
@@ -72,8 +71,6 @@ pub struct Tui<const SLOTS: usize, const BLOCK: usize, const N: usize> {
 
     /// Sender of CtrlSignal
     ctrl_tx: Sender<CtrlSignal>,
-
-    
 }
 
 impl<const SLOTS: usize, const BLOCK: usize, const N: usize> Tui<SLOTS, BLOCK, N> {
@@ -112,7 +109,8 @@ impl<const SLOTS: usize, const BLOCK: usize, const N: usize> Tui<SLOTS, BLOCK, N
         let control_view = ControlView::new(states.clone(), gain_table);
 
         Self {
-            states, signal_view,
+            states,
+            signal_view,
             control_view,
             info_view,
             status_bar: StatusBar,
@@ -202,9 +200,7 @@ impl<const SLOTS: usize, const BLOCK: usize, const N: usize> Tui<SLOTS, BLOCK, N
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter if self.fullscreen => {}
 
             KeyCode::Tab | KeyCode::BackTab => {
-                self.states
-                    .focus
-                    .set(self.states.focus.get().next());
+                self.states.focus.set(self.states.focus.get().next());
             }
 
             KeyCode::Enter => {
@@ -442,7 +438,10 @@ fn split_sidebar(area: Rect, control_open: bool, info_open: bool) -> (Rect, Rect
     let rest = h - control_h;
     let info_h = if info_open { rest } else { rest.min(1) };
 
-    let control = Rect { height: control_h, ..area };
+    let control = Rect {
+        height: control_h,
+        ..area
+    };
     let info = Rect {
         y: area.y + control_h,
         height: info_h,
@@ -465,7 +464,10 @@ mod test {
             (a.height, b.height)
         };
 
-        assert_eq!(hs(true, true), (control_view::HEIGHT, 23 - control_view::HEIGHT));
+        assert_eq!(
+            hs(true, true),
+            (control_view::HEIGHT, 23 - control_view::HEIGHT)
+        );
         assert_eq!(hs(true, false), (22, 1));
         assert_eq!(hs(false, true), (1, 22));
         assert_eq!(hs(false, false), (1, 1));
@@ -482,4 +484,3 @@ mod test {
         }
     }
 }
-

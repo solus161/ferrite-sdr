@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
-use std::{array, usize};
 use std::sync::{Arc, atomic::AtomicI32};
+use std::{array, usize};
 
 use crate::complex::ComplexF32;
 
@@ -32,7 +32,7 @@ impl DcBlocker {
             offset: 0.0,
         }
     }
-    
+
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let y = x - self.offset;
@@ -367,10 +367,148 @@ impl IqDcBlocker {
             q_blocker: DcBlocker::new(sample_rate),
         }
     }
-    
+
     #[inline]
     pub fn process(&mut self, i: f32, q: f32) -> (f32, f32) {
         (self.i_blocker.process(i), self.q_blocker.process(q))
+    }
+}
+
+/// Blind I/Q imbalance correction, for zero-IF tuners like the FC0013.
+///
+/// A gain or phase mismatch between the I and Q paths puts a mirror image of
+/// every signal at the opposite side of the LO. With balanced I and Q, a busy
+/// RF scene is *circular*: equal I/Q power and no I·Q correlation, so
+/// `E[x²] = 0`. Imbalance breaks exactly that, which makes `E[y²]` the error.
+///
+/// One complex tap (Anttila & Valkama's circularity-based compensator):
+///
+/// ```text
+/// y = x + w · conj(x)
+/// w ← w − μ · y² / P        P = running mean of |y|²
+/// ```
+///
+/// Normalising by `P` makes the convergence speed independent of tuner gain.
+/// Near convergence `E[y²] / P ≈ E[x²] / P + 2w`, so `w` settles with a time
+/// constant of `1 / (2μ)` samples; `new` picks `μ` from that.
+///
+/// Must run **after** the DC blocker: a DC offset is not circular either, and
+/// would pull `w` away from the true imbalance.
+///
+/// One tap corrects a mismatch that is flat across the band. A frequency
+/// dependent one (mismatched I and Q baseband filters) leaves some image near
+/// the band edges; that needs a multi-tap version.
+pub struct IqBalancer {
+    wr: f32,
+    wi: f32,
+    mu: f32,
+    /// Running mean of |y|², for the normalisation.
+    power: f32,
+    power_alpha: f32,
+}
+
+impl IqBalancer {
+    /// `tau_s` is the settling time constant in seconds. A few hundred ms is
+    /// slow enough that `w` does not ripple into the audio and fast enough to
+    /// follow a gain change.
+    pub fn new(sample_rate: u32, tau_s: f32) -> Self {
+        let fs = sample_rate as f32;
+        Self {
+            wr: 0.0,
+            wi: 0.0,
+            mu: 1.0 / (2.0 * tau_s * fs),
+            // The power estimate only has to be in the right ballpark, and it
+            // must settle well before `w` does: 10× faster.
+            power: 1e-3,
+            power_alpha: 10.0 / (tau_s * fs),
+        }
+    }
+
+    #[inline]
+    pub fn process(&mut self, i: f32, q: f32) -> (f32, f32) {
+        // y = x + w·conj(x), with conj(x) = i − jq
+        let yi = i + self.wr * i + self.wi * q;
+        let yq = q + self.wi * i - self.wr * q;
+
+        let p = yi * yi + yq * yq;
+        self.power += self.power_alpha * (p - self.power);
+
+        // w −= μ·y²/P,  y² = (yi² − yq²) + j·2·yi·yq
+        let k = self.mu / (self.power + 1e-12);
+        self.wr -= k * (yi * yi - yq * yq);
+        self.wi -= k * 2.0 * yi * yq;
+
+        (yi, yq)
+    }
+
+    /// The current correction tap, for display or tests.
+    pub fn weight(&self) -> (f32, f32) {
+        (self.wr, self.wi)
+    }
+}
+
+#[cfg(test)]
+mod iq_balancer_tests {
+    use super::*;
+    use crate::fft::Fft;
+
+    const FS: u32 = 2_400_000;
+    const N: usize = 2048;
+    /// Tone bin, well away from DC so the image bin is a different one.
+    const K: usize = 100;
+
+    /// A complex tone at +K bins, with Q scaled by `gain` and skewed by `phase`
+    /// radians — the classic I/Q imbalance model.
+    fn imbalanced(n: usize, gain: f32, phase: f32) -> (f32, f32) {
+        let ph = 2.0 * core::f32::consts::PI * ((K * n) % N) as f32 / N as f32;
+        (0.5 * ph.cos(), 0.5 * gain * (ph + phase).sin())
+    }
+
+    /// Image level in dB relative to the tone, over the last window of `iq`.
+    fn image_rejection(iq: &[f32]) -> f32 {
+        let mut fft = Fft::<N>::new();
+        let out = fft.push(&iq[iq.len() - 2 * N..]).expect("one full window");
+        out[N / 2 - K] - out[N / 2 + K]
+    }
+
+    fn run(gain: f32, phase: f32, enabled: bool) -> (Vec<f32>, IqBalancer) {
+        let mut bal = IqBalancer::new(FS, 0.01);
+        // 20 time constants: fully settled.
+        let total = (0.2 * FS as f32) as usize;
+        let mut iq = Vec::with_capacity(2 * N);
+        for n in 0..total {
+            let (i, q) = imbalanced(n, gain, phase);
+            let (i, q) = if enabled { bal.process(i, q) } else { (i, q) };
+            if n >= total - N {
+                iq.extend_from_slice(&[i, q]);
+            }
+        }
+        (iq, bal)
+    }
+
+    /// 10 % gain and 5° phase error, roughly an uncalibrated zero-IF dongle.
+    /// Uncorrected the image sits around −25 dB; corrected it must be gone.
+    #[test]
+    fn removes_image_from_imbalanced_tone() {
+        let (gain, phase) = (1.1, 5f32.to_radians());
+
+        let (raw, _) = run(gain, phase, false);
+        let before = image_rejection(&raw);
+        assert!(before > -30.0, "test signal should show an image: {before} dB");
+
+        let (fixed, _) = run(gain, phase, true);
+        let after = image_rejection(&fixed);
+        assert!(after < -60.0, "image still at {after} dB (was {before} dB)");
+    }
+
+    /// Already balanced input must come out balanced: the tap stays near zero
+    /// and no image is invented.
+    #[test]
+    fn leaves_balanced_signal_alone() {
+        let (iq, bal) = run(1.0, 0.0, true);
+        let (wr, wi) = bal.weight();
+        assert!(wr.abs() < 1e-3 && wi.abs() < 1e-3, "w = ({wr}, {wi})");
+        assert!(image_rejection(&iq) < -60.0);
     }
 }
 
@@ -554,7 +692,7 @@ pub fn rssi_dbfs_x10(buf_i: &[f32], buf_q: &[f32]) -> i32 {
     let mut acc = 0.0f32;
     for (i, q) in buf_i.iter().zip(buf_q.iter()) {
         acc += i * i + q * q;
-    };
+    }
     let mean_pow = acc / buf_i.len() as f32;
 
     // Convert to db
@@ -579,9 +717,16 @@ pub struct Squelch {
 }
 
 impl Squelch {
-    pub fn new(open: Arc<AtomicI32>, close_band: f32, attack: f32, decay: f32) -> Self{
+    pub fn new(open: Arc<AtomicI32>, close_band: f32, attack: f32, decay: f32) -> Self {
         assert!(close_band > 0.0);
-        Self { open, close_band, is_open: false, envelop: 0.0, attack, decay }
+        Self {
+            open,
+            close_band,
+            is_open: false,
+            envelop: 0.0,
+            attack,
+            decay,
+        }
     }
 
     pub fn process(&mut self, buf_i: &[f32], buf_q: &[f32], output: &mut [f32]) {
@@ -590,28 +735,32 @@ impl Squelch {
 
         let mut magnitude: f32 = 0.0;
         let open = self.open.load(Ordering::Relaxed) as f32;
-        buf_i.iter().zip(buf_q.iter()).zip(output.iter_mut()).for_each(|((i, q), o)| {
-            magnitude = (i*i + q*q).sqrt();
+        buf_i
+            .iter()
+            .zip(buf_q.iter())
+            .zip(output.iter_mut())
+            .for_each(|((i, q), o)| {
+                magnitude = (i * i + q * q).sqrt();
 
-            // Envelop is smoothed out based on attack/decay rate
-            // These two may not be the same
-            if magnitude > self.envelop {
-                self.envelop += self.attack * (magnitude - self.envelop);
-            } else {
-                self.envelop += self.decay * (magnitude - self.envelop)
-            }
+                // Envelop is smoothed out based on attack/decay rate
+                // These two may not be the same
+                if magnitude > self.envelop {
+                    self.envelop += self.attack * (magnitude - self.envelop);
+                } else {
+                    self.envelop += self.decay * (magnitude - self.envelop)
+                }
 
-            // db for volts, amperes, sound pressure
-            let db = (20.0 * self.envelop.log10()).max(-90.0);
-            
-            if !self.is_open && db > open {
-                self.is_open = true;
-            } else if self.is_open && db < open - self.close_band {
-                self.is_open = false;
-            };
+                // db for volts, amperes, sound pressure
+                let db = (20.0 * self.envelop.log10()).max(-90.0);
 
-            *o = if self.is_open { 1.0 } else { 0.0 }
-        });
+                if !self.is_open && db > open {
+                    self.is_open = true;
+                } else if self.is_open && db < open - self.close_band {
+                    self.is_open = false;
+                };
+
+                *o = if self.is_open { 1.0 } else { 0.0 }
+            });
     }
 }
 
@@ -688,8 +837,7 @@ impl PilotPll {
         // B_n = (ω_n / 2)·(ζ + 1/(4ζ)) with B_n in Hz and ω_n in rad/s, so
         // ω_n = 2·B_n / (ζ + 1/(4ζ)) — a factor of 2, not 2π. The 1.0607 is
         // ζ + 1/(4ζ) at ζ = 0.707.
-        let wn = 2.0 * loop_bw_hz
-            / (sample_rate * (Self::DAMPING + 1.0 / (4.0 * Self::DAMPING)));
+        let wn = 2.0 * loop_bw_hz / (sample_rate * (Self::DAMPING + 1.0 / (4.0 * Self::DAMPING)));
 
         let one_pole = |hz: f32| 1.0 - (-std::f32::consts::TAU * hz / sample_rate).exp();
 
@@ -950,7 +1098,11 @@ mod stereo_tests {
         let (l, r) = decode(&x, &mut pll);
         assert!(!pll.is_stereo());
         let tail = l.len() - 12_000;
-        let d: Vec<f32> = l[tail..].iter().zip(&r[tail..]).map(|(a, b)| a - b).collect();
+        let d: Vec<f32> = l[tail..]
+            .iter()
+            .zip(&r[tail..])
+            .map(|(a, b)| a - b)
+            .collect();
         assert!(rms(&d) < 1e-4, "L and R must be identical in mono");
     }
 }

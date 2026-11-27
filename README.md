@@ -19,6 +19,9 @@ implemented. See [Limitations](#limitations).
   moves the channel inside the span without retuning
 - Gain stepped through the tuner's real gain table, or AGC
 - Squelch, volume, mute, PPM correction, tuner bandwidth
+- I/Q imbalance correction (blind, adaptive), on by default and switchable
+- librtlsdr hardware offset tuning, which moves internal tuner spurs, the DC
+  spike and the I/Q image out of view on zero-IF tuners (FC0013, E4000)
 - Pause (`Space`) stops the dongle, the audio stream and the FFT, not just
   the sound
 - RSSI, stereo pilot, ring lag and audio underruns in the Info panel
@@ -97,10 +100,26 @@ cargo build --release --features pipewire  # PipeWire (needs libpipewire, libspa
 ## Usage
 
 ```sh
-ferrite-sdr                    # start on 91.0 MHz
-ferrite-sdr --trace            # also log to ./ferrite-sdr.log
-ferrite-sdr --trace /tmp/f.log # log to a chosen file
+ferrite-sdr                            # start on 91.0 MHz
+ferrite-sdr --freq 57.450              # tune 57.450 MHz (centre 350 kHz below)
+ferrite-sdr --center 57.6              # centre on 57.6 MHz (tuned 350 kHz above)
+ferrite-sdr --center 57.0 --freq 57.6  # set both
+ferrite-sdr --offset-tuning            # start with hardware offset tuning on
+ferrite-sdr --trace                    # also log to ./ferrite-sdr.log
+ferrite-sdr --trace /tmp/f.log         # log to a chosen file
 ```
+
+| Option | Effect |
+|---|---|
+| `--freq <MHz>` | Channel to tune at startup (Tuned). Without `--center`, the centre sits 350 kHz below it |
+| `--center <MHz>` | Dongle centre frequency at startup (Freq). Without `--freq`, the channel sits 350 kHz above it. With both, the channel must be within 1 MHz of the centre |
+| `--offset-tuning` | Start with **Offset tuning** on (see Controls) |
+| `--trace [path]` | Log to a file, `./ferrite-sdr.log` by default |
+| `--iq-csv [path]` | Debug: ~20 IQ samples/s at each stage (raw, DC-removed, balanced) plus imbalance statistics, `./ferrite-iq.csv` by default |
+| `--iq-burst [path]` | Debug: one contiguous 8192-sample IQ block per second at each stage, `./ferrite-burst.csv` by default. `tools/burst_spectrum.py` plots its spectrum |
+
+Frequencies are in MHz and may be decimal. An out-of-range value exits with an
+error.
 
 The screen has a sidebar with two panels, **Control** and **Info**, next to
 the spectrum and waterfall. Warnings and errors flash on the bottom bar. Press
@@ -135,6 +154,8 @@ the spectrum and waterfall. Warnings and errors flash on the bottom bar. Press
 | AGC | Tuner automatic gain |
 | BW | Tuner bandwidth |
 | PPM | Frequency correction for the dongle's crystal |
+| Offset tuning | librtlsdr hardware offset tuning: the tuner's oscillator sits about 2 MHz from Freq and the RTL2832 shifts the band back, so the display is unchanged. Moves the DC spike, I/Q image and the tuner's own mixing spurs out of view. Not supported on R820T/R828D (the trace log says so) |
+| IQ bal | Adaptive I/Q imbalance correction, which suppresses the mirror image of strong signals across the centre. On by default |
 | Volume, Mute | Audio output level |
 | Squelch | Signal level below which audio is muted |
 | De-emph | De-emphasis time constant (display only, see below) |
@@ -154,6 +175,7 @@ picture by only about 4% of its width; use a larger Step to move faster.
 | No sound | Check ALSA's default output (`aplay -l`, `alsamixer`), and that `Mute` is off and `Squelch` is below the RSSI shown in Info |
 | Build fails in `libspa-sys` | You built with `--features pipewire` without the PipeWire dev packages. Use `./install.sh --pipewire`, or build without the feature |
 | Build fails in `rtlsdr_sys` | `librtlsdr-dev` is missing |
+| A strong column that moves the opposite way when you change Freq (e.g. near 57.6 MHz) | A mixing spur generated inside the tuner, not a station. Turn on **Offset tuning**, or move Freq a few hundred kHz away. See PLAN.md §8.0 |
 | Anything else | Run with `--trace` and read `ferrite-sdr.log`. Panics are recorded there too |
 
 `rtl_test -t` (from the `rtl-sdr` package) checks the dongle independently of
@@ -175,6 +197,9 @@ The workspace has two crates:
   multi-consumer ring. It has no device, audio or UI dependencies.
 - `crates/ferrite-sdr`: the application. It has the dongle source and DSP
   chain, the cpal speaker, and the ratatui interface.
+- `vendor/rtlsdr_mt`: `rtlsdr_mt` 2.2.0 with `set_offset_tuning` added, used
+  through `[patch.crates-io]` in the root `Cargo.toml`.
+- `tools/burst_spectrum.py`: spectrum of an `--iq-burst` dump (no numpy).
 
 ```sh
 cargo test

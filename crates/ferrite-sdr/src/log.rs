@@ -128,10 +128,7 @@ pub struct StderrRedirect(());
 impl StderrRedirect {
     pub fn new() -> std::io::Result<Self> {
         let target = match TRACE.get() {
-            Some(Some(file)) => file
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .try_clone()?,
+            Some(Some(file)) => file.lock().unwrap_or_else(|p| p.into_inner()).try_clone()?,
             _ => File::options().write(true).open("/dev/null")?,
         };
         // SAFETY: plain fd calls on descriptors this process owns; `target`

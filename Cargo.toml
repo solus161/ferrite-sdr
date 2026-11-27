@@ -20,6 +20,11 @@ repository = "https://github.com/solus161/ferrite-sdr"
 # rather than here. A dev build leaves all of that at opt-level 0. Add
 # `[profile.dev.package.ferrite-sdr] opt-level = 3` if you want a debug build that
 # runs at a realistic speed.
+# rtlsdr_mt 2.2.0 plus `Controller::set_offset_tuning` (which upstream does not
+# wrap). Its device handle is private, so the call cannot be made from outside.
+[patch.crates-io]
+rtlsdr_mt = { path = "vendor/rtlsdr_mt" }
+
 [profile.dev.package.sdr-core]
 opt-level = 3
 

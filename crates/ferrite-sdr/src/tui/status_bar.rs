@@ -11,7 +11,6 @@
 //! the bar only ever shows the latest; `--trace` keeps the history. Warnings
 //! and errors arrive here too, styled by level, since there is no log panel.
 
-
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -102,7 +101,13 @@ mod test {
     /// A transient message takes the whole bar, field or not.
     #[test]
     fn a_status_message_replaces_everything() {
-        let r = row(Some(("Freq", "90.650 MHz".into())), Some((Level::Info, "Muted")));
-        assert!(r.contains("Muted") && !r.contains("Freq") && !r.contains("help"), "{r:?}");
+        let r = row(
+            Some(("Freq", "90.650 MHz".into())),
+            Some((Level::Info, "Muted")),
+        );
+        assert!(
+            r.contains("Muted") && !r.contains("Freq") && !r.contains("help"),
+            "{r:?}"
+        );
     }
 }

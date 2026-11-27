@@ -1,23 +1,16 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::Receiver;
-use std::{ array,
-    thread::{self, JoinHandle},
-};
+use std::sync::{Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 use rtlsdr_mt::Reader;
 
 use sdr_core::control_signal::CtrlSignal;
 use sdr_core::{
-    dsp::{IqDcBlocker, Xlator},
     exceptions::CustomError,
     spmc::RingProducer,
 };
-
-use sdr_core::dsp::center_iq;
-
-use super::dsp::DSPFlow;
 
 /// Audio sample rate is fixed at 48kHz, this set the RTL sample rate at 2.4MHz
 /// pretty close to the hardware limit.
@@ -41,7 +34,7 @@ pub const OFFSET_TUNING_HZ: u32 = 350_000;
 /// How far the tuned channel may sit from the centre, either side.
 /// The invariant this has to satisfy is `TUNE_SPAN_HZ + bandwidth / 2 < sample_rate / 2`.
 /// The whole channel must stay inside the digitised span, or
-/// its far edge folds back across Nyquist. 
+/// its far edge folds back across Nyquist.
 pub const TUNE_SPAN_HZ: u32 = 1_000_000;
 
 /// Hold `tuned` inside [`TUNE_SPAN_HZ`] of `center`.
@@ -63,6 +56,30 @@ pub fn clamp_tuned(center: u32, tuned: u32) -> u32 {
 /// is programmed. It is kept correct for tuners that do honour it.
 fn tuner_bandwidth(channel_hz: u32) -> u32 {
     2 * (TUNE_SPAN_HZ + channel_hz / 2)
+}
+
+/// Switch librtlsdr's hardware offset tuning, logging the outcome. Returns
+/// whether the call succeeded.
+///
+/// With it on, the tuner's analogue LO sits about `rate/2 × 1.7` (≈2 MHz at
+/// 2.4 MS/s) below the centre and the RTL2832 shifts the band back digitally.
+/// That moves the mixer's LO-harmonic products — the moving "fat column" near
+/// 57.6 MHz, PLAN.md §8.0 — out of view. Unsupported on R820T/R828D.
+fn apply_offset_tuning(ctl: &mut rtlsdr_mt::Controller, on: bool) -> bool {
+    match ctl.set_offset_tuning(on) {
+        Ok(()) => {
+            log_info!(
+                "hardware offset tuning {} (librtlsdr reports {})",
+                if on { "on" } else { "off" },
+                if ctl.offset_tuning() { "on" } else { "off" }
+            );
+            true
+        }
+        Err(()) => {
+            log_warn!("hardware offset tuning not supported by this tuner");
+            false
+        }
+    }
 }
 
 /// Snap a request in librtlsdr's tenths of a dB to the nearest gain the tuner
@@ -130,7 +147,7 @@ impl RunGate {
     }
 }
 
-pub struct Source {
+pub struct SDR {
     /// rtl lib
     // ctl: Controller,
     reader: Reader,
@@ -162,34 +179,40 @@ pub struct Source {
     /// from the one draining `ctrl_rx`, so a retune cannot reach it by method
     /// call. The controller stores here and the callback polls once per USB
     /// buffer, which is the same shape as every other DSP-applied setting.
-    xlator_offset: Arc<AtomicI32>,
+    pub xlator_offset: Arc<AtomicI32>,
 }
 
-impl Source {
+impl SDR {
     pub fn new(
         sample_rate: u32,
         center_freq: u32,
         tuned_freq: u32,
         bandwidth: u32,
         gain_db: u32,
+        offset_tuning: bool,
         ctrl_rx: Receiver<CtrlSignal>,
     ) -> Self {
         // ── SDR setup (librtlsdr via rtlsdr_mt) ─────────────────────────────────
-        let (mut ctl, reader) =
-            rtlsdr_mt::open(0).unwrap_or_else(|_| panic!("{}", CustomError::RtlOpenDevice(0).to_string()));
+        let (mut ctl, reader) = rtlsdr_mt::open(0)
+            .unwrap_or_else(|_| panic!("{}", CustomError::RtlOpenDevice(0).to_string()));
 
         // `center_freq` *is* the LO now. Nothing is derived from it, and it is
         // also what the waterfall is centred on, so the axis cannot drift out of
         // step with the hardware.
-        ctl.set_center_freq(center_freq).unwrap_or_else(|_| {
-            panic!("{}", CustomError::RtlSetFreq(center_freq).to_string())
-        });
+        ctl.set_center_freq(center_freq)
+            .unwrap_or_else(|_| panic!("{}", CustomError::RtlSetFreq(center_freq).to_string()));
 
         let tuner_bw = tuner_bandwidth(bandwidth);
         ctl.set_bandwidth(tuner_bw)
             .unwrap_or_else(|_| panic!("{}", CustomError::RtlSetBandwidth(tuner_bw).to_string()));
-        ctl.set_sample_rate(sample_rate)
-            .unwrap_or_else(|_| panic!("{}", CustomError::RtlSetSampleRate(sample_rate).to_string()));
+        ctl.set_sample_rate(sample_rate).unwrap_or_else(|_| {
+            panic!("{}", CustomError::RtlSetSampleRate(sample_rate).to_string())
+        });
+
+        // After the rate (librtlsdr derives the analogue LO shift from it,
+        // `rate/2 × 1.7`) and after the bandwidth (in case setting it re-touches
+        // the IF). Same order SDR++ uses.
+        let mut offset_on = offset_tuning && apply_offset_tuning(&mut ctl, true);
 
         // ── Gain: manual, not AGC ───────────────────────────────────────────────
         // The RTL2832's AGC is *digital*, downstream of the ADC. It cannot improve
@@ -284,8 +307,9 @@ impl Source {
                     // the station out entirely.
                     CtrlSignal::Bandwidth(bw) => {
                         let tuner_bw = tuner_bandwidth(bw);
-                        ctl.set_bandwidth(tuner_bw)
-                            .unwrap_or_else(|_| panic!("{}", CustomError::RtlSetBandwidth(tuner_bw).to_string()));
+                        ctl.set_bandwidth(tuner_bw).unwrap_or_else(|_| {
+                            panic!("{}", CustomError::RtlSetBandwidth(tuner_bw).to_string())
+                        });
                         // "requested", not "set": librtlsdr's fc0013_set_bw is
                         // a stub that returns success and programs nothing, so
                         // on this dongle the number below is what we asked for,
@@ -295,6 +319,16 @@ impl Source {
                             tuner_bw as f32 / 1e3,
                             bw as f32 / 1e3
                         );
+                        // librtlsdr may reprogram the IF along with the
+                        // bandwidth; re-assert offset tuning so it survives.
+                        if offset_on {
+                            offset_on = apply_offset_tuning(&mut ctl, true);
+                        }
+                    }
+
+                    CtrlSignal::OffsetTuning(on) => {
+                        let ok = apply_offset_tuning(&mut ctl, on);
+                        offset_on = on && ok;
                     }
 
                     // Snapped against the same table `new` used, so the TUI and
@@ -303,10 +337,12 @@ impl Source {
                     // this value" — see `CtrlSignal::GainTenths`.
                     CtrlSignal::GainTenths(tenths) => {
                         let g = snap_gain_tenths(&gains, tenths);
-                        ctl.disable_agc()
-                            .unwrap_or_else(|_| panic!("{}", CustomError::RtlDisableAgc.to_string()));
-                        ctl.set_tuner_gain(g)
-                            .unwrap_or_else(|_| panic!("{}", CustomError::RtlSetGain(g).to_string()));
+                        ctl.disable_agc().unwrap_or_else(|_| {
+                            panic!("{}", CustomError::RtlDisableAgc.to_string())
+                        });
+                        ctl.set_tuner_gain(g).unwrap_or_else(|_| {
+                            panic!("{}", CustomError::RtlSetGain(g).to_string())
+                        });
                         if g != tenths {
                             log_warn!(
                                 "tuner took {:.1} dB, not {:.1} dB",
@@ -317,8 +353,9 @@ impl Source {
                     }
 
                     CtrlSignal::AgcOn => {
-                        ctl.enable_agc()
-                            .unwrap_or_else(|_| panic!("{}", CustomError::RtlEnableAgc.to_string()));
+                        ctl.enable_agc().unwrap_or_else(|_| {
+                            panic!("{}", CustomError::RtlEnableAgc.to_string())
+                        });
                     }
 
                     CtrlSignal::Ppm(ppm) => ctl
@@ -375,111 +412,31 @@ impl Source {
     /// so this will not block UI
     pub fn start_receive(
         mut self,
-        mut producer_sp: RingProducer<f32, IQ_SLOTS, CPAL_BLOCK>,
-        mut producer_fft: RingProducer<f32, IQ_SLOTS, IQ_BLOCK>,
-        squelch: Arc<AtomicI32>,
-        rssi_dbfs_x10: Arc<AtomicI32>,
-        stereo: Arc<AtomicBool>,
-        pilot_x10: Arc<AtomicI32>,
+        mut producer_iq: RingProducer<u8, IQ_SLOTS, IQ_BLOCK>,
     ) -> Result<(JoinHandle<()>, JoinHandle<()>), CustomError> {
-        // ── DSP: runs inside librtlsdr's async read callback ────────────────────
-        // read_async blocks this (main) thread and invokes the closure per USB
-        // buffer, on this same thread. cpal's callback runs on its own thread, so
-        // only finished audio crosses the ring.
-        //
-        // Audio goes into the ring one sample at a time via `push`, which
-        // publishes once CPAL_BLOCK of them have accumulated. No staging array:
-        // a block is 163 or 164 samples so it never aligns with a USB transfer,
-        // and `push` keeps the fill position in the producer — which is exactly
-        // what makes the misalignment harmless.
-
-        // DC blocker on I and Q, ahead of the FFT tap so the tuner's LO spike
-        // is removed from the waterfall's centre bin as well as the audio leg.
-        let mut dc_blocker = IqDcBlocker::new(self.sample_rate);
-
-        // Brings the tuned channel down to DC for the demodulator. Positive
-        // offset = shift down; see `Xlator::new`, whose delta carries the minus
-        // sign. The offset is `tuned_freq - center_freq` and is refreshed from
-        // the shared atomic once per USB buffer.
-        let xlator_offset = self.xlator_offset.clone();
-        let mut applied_offset = xlator_offset.load(Ordering::Relaxed);
-        let mut xlator = Xlator::new(applied_offset as f32, self.sample_rate as f32);
-        // Multi phase decimator
-        let mut dsp = DSPFlow::new_boxed(squelch);
-
-        let mut buf: [f32; IQ_BLOCK] = array::from_fn(|_| 0.0f32);
-        let mut buf_i: [f32; 8192] = array::from_fn(|_| 0.0f32);
-        let mut buf_q: [f32; 8192] = array::from_fn(|_| 0.0f32);
-
+        // Thread for receiving stream from SDR
         let builder = thread::Builder::new()
             .stack_size(8 << 20)
             .name("thread-sdr".to_string());
+
         let gate = self.gate.clone();
-        let handle = builder
+        let handle_audio = builder
             .spawn(move || {
-                // Defined once and passed by `&mut` so it survives a pause:
-                // `read_async` returns on every cancel, and the DSP state, the
-                // producers and the translator all live in this closure.
-                let mut on_buffer = move |bytes: &[u8]| {
-                        // Once per buffer rather than per sample: a retune is a
-                        // UI-rate event, and `set_offset` leaves the phasor
-                        // untouched, so the change is phase-continuous and makes
-                        // no click in the audio.
-                        let want = xlator_offset.load(Ordering::Relaxed);
-                        if want != applied_offset {
-                            xlator.set_offset(want as f32);
-                            applied_offset = want;
-                        }
-
-                        // bytes: interleaved u8 IQ [I0,Q0,I1,Q1,...] at rtl_rate
-                        // DSP right here
-                        for (idx, pair) in bytes.chunks_exact(2).enumerate() {
-                            // u8 → centered f32 in ~[-1, 1]
-                            let (i, q) = center_iq(pair[0], pair[1]);
-                            let (i, q) = dc_blocker.process(i, q);
-
-                            // The FFT tap sits *ahead* of the translator, and has
-                            // to. Shifting a sampled signal is a circular rotation
-                            // of its spectrum, so translating first wraps the
-                            // bottom of the span around to the top, where it gets
-                            // drawn under labels a whole sample rate off its real
-                            // frequency. Tapping here keeps the waterfall over the
-                            // true digitised span, centred on the LO.
-                            (buf[2 * idx], buf[2 * idx + 1]) = (i, q);
-
-                            // Audio leg: bring the tuned channel down to DC.
-                            let (i, q) = xlator.process_sample(i, q);
-                            buf_i[idx] = i;
-                            buf_q[idx] = q;
-                        }
-                        // 2.4 MHz -> 300 kHz, demodulate, resample to 48 kHz.
-                        // Returns 163 or 164 live samples.
-                        let (n, rssi) = dsp.process(&buf_i, &buf_q);
-                        rssi_dbfs_x10.store(rssi, Ordering::Relaxed);
-                        stereo.store(dsp.is_stereo(), Ordering::Relaxed);
-                        // Tenths of a percent of full deviation.
-                        pilot_x10.store((dsp.pilot_level() * 1000.0).round() as i32, Ordering::Relaxed);
-
-                        // Feed speaker, one interleaved frame at a time.
-                        for (l, r) in dsp.out_l[..n].iter().zip(dsp.out_r[..n].iter()) {
-                            let _ = producer_sp.push(*l);
-                            let _ = producer_sp.push(*r);
-                        }
-
-                        // Feed FFT
-                        let _ = producer_fft.write(&buf);
-                };
-
                 // One `read_async` per running stretch. It returns when the
                 // controller cancels it, for a pause or a quit, and the gate
                 // says which.
+                let mut dsp_callback = move |bytes: &[u8]| {
+                    // TODO: write could fail due to slow consumer
+                    let _ = producer_iq.write(bytes);
+                };
+
                 loop {
                     if gate.wait_while_paused() == RunState::Quit {
                         break;
                     }
                     if self
                         .reader
-                        .read_async(15, IQ_BLOCK as u32, &mut on_buffer)
+                        .read_async(15, IQ_BLOCK as u32, &mut dsp_callback)
                         .is_err()
                     {
                         log_error!("rtlsdr: read_async failed, streaming stopped");
@@ -489,7 +446,12 @@ impl Source {
             })
             .unwrap();
 
-        Ok((handle, self.ctrl_handle))
+        Ok((handle_audio, self.ctrl_handle))
+    }
+
+    /// Give out its own RunGate so input/control signal could reach DSP
+    pub fn control_gate(&self) -> RunGate {
+        self.gate.clone()
     }
 }
 

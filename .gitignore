@@ -1,2 +1,9 @@
 /target
 *.log
+
+# IQ debug dumps (--iq-csv, --iq-burst)
+ferrite-iq.csv
+ferrite-burst.csv
+iq_dump.csv
+
+__pycache__/

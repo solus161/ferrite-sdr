@@ -26,7 +26,7 @@ use ratatui::widgets::{Block, Widget};
 use crate::tui::colors::{self, CYAN_GLOW, ORANGE_BASE, ORANGE_DANGER, ORANGE_GLOW};
 
 use super::tui_states::{Health, UNMEASURED};
-use crate::source::source::IQ_SLOTS;
+use crate::source::IQ_SLOTS;
 
 const ROWS: usize = 10;
 
@@ -250,9 +250,9 @@ fn lag_color(t: f32) -> Color {
 fn rssi_color(rssi: f32) -> Color {
     match rssi {
         x if x >= -10.0 => CYAN_GLOW,
-        x if (-30.0..-10.0).contains(&x) => ORANGE_GLOW, 
+        x if (-30.0..-10.0).contains(&x) => ORANGE_GLOW,
         x if (-60.0..-30.0).contains(&x) => ORANGE_BASE,
         x if x <= -60.0 => ORANGE_DANGER,
-        _ => ORANGE_DANGER
+        _ => ORANGE_DANGER,
     }
 }
